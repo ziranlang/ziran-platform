@@ -698,6 +698,9 @@ export class Runtime extends PageHost<ZxProgram> {
       this.nameGlobals();
     }
     Object.defineProperties(this.objectConstructor, {
+      ...(this.ownDescriptor && {
+        getOwnPropertyDescriptor: { value: this.ownDescriptor }
+      }),
       preventExtensions: { value: objectIntegrity.preventExtensions },
       freeze: { value: objectIntegrity.freeze },
       seal: { value: objectIntegrity.seal },
@@ -730,8 +733,11 @@ export class Runtime extends PageHost<ZxProgram> {
   }
   // Host intrinsics, including functions returned by built-in methods, share
   // the same prototype identities as values created directly by guest code.
-  private prototypeOf(value: unknown) {
+  private prototypeOf(value: unknown, realm: "host" | "guest" = "guest") {
     const parent = Object.getPrototypeOf(value);
+    if (realm === "host") {
+      return parent;
+    }
     if (
       this.awaitableParent !== undefined &&
       parent === this.promises.ZxPromise.prototype
@@ -769,9 +775,6 @@ export class Runtime extends PageHost<ZxProgram> {
         return own;
       }
     }.getOwnPropertyDescriptor;
-    Object.defineProperty(this.objectConstructor, "getOwnPropertyDescriptor", {
-      value: this.ownDescriptor
-    });
   }
   // A program's Math or Date is not the page's. The program tells its own by name.
   private languageGlobal(key: unknown, value: unknown) {
@@ -919,15 +922,27 @@ export class Runtime extends PageHost<ZxProgram> {
   }
 
   // A value from the browser: its promises and dates become those of the program.
-  private adopted(value: unknown) {
-    if (this.dates && value instanceof Date && !objectStates.has(value)) {
-      const { key, parent } = this.dates;
-      const time = value.getTime();
-      Object.setPrototypeOf(value, parent);
-      setObjectState([value, key, "Date", time], this);
+  private adopted(value: object, dates: typeof this.dates | null = this.dates) {
+    if (isZxPromise(value)) {
       return value;
     }
-    return this.fromHost(value);
+    // Inspect the immediate host prototype once. A deeper lookup can run a proxy trap.
+    const direct = this.prototypeOf(value, "host");
+    if (direct === Promise.prototype) {
+      return this.fromHost(value);
+    }
+    if (
+      dates &&
+      direct === Date.prototype &&
+      !objectStates.has(value) &&
+      isHostDate(value)
+    ) {
+      const { key, parent } = dates;
+      const time = Date.prototype.getTime.call(value);
+      Object.setPrototypeOf(value, parent);
+      setObjectState([value, key, "Date", time], this);
+    }
+    return value;
   }
 
   private stderrLine = "";
@@ -1551,7 +1566,9 @@ export class Runtime extends PageHost<ZxProgram> {
             name: { value: body.name, configurable: true },
             length: { value: length, configurable: true }
           });
-          if (this.trackCallers) publicFunctions.set(body, wrapped);
+          if (this.trackCallers) {
+            publicFunctions.set(body, wrapped);
+          }
           keepFacts(wrapped, { name: wrapped.name, arity: publicArity, runtime: this });
           return wrapped;
         }
@@ -2255,13 +2272,13 @@ export class Runtime extends PageHost<ZxProgram> {
     if (typeof obj === "number" && !Object.hasOwn(Number.prototype, key)) {
       return Reflect.get(this.objectPrototype, key, obj);
     }
+    const value = getProperty(obj, key);
     if (this.pageGlobals && obj === globalThis) {
-      const own = this.languageGlobal(key, obj[key]);
+      const own = this.languageGlobal(key, value);
       if (own !== undefined) {
         return own;
       }
     }
-    const value = getProperty(obj, key);
     const member = key === "promise" ? eventPromise(value) : value;
     // Web IDL attributes and methods can expose the same host promise.
     // Check only the immediate realm prototype to avoid walking proxy chains.
@@ -2269,10 +2286,7 @@ export class Runtime extends PageHost<ZxProgram> {
       this.documentLookup &&
       typeof member === "object" &&
       member !== null &&
-      !delegates.has(member) &&
-      !isZxPromise(member) &&
-      (this.prototypeOf(member) === this.promises.promiseConstructor.prototype ||
-        (this.dates && Object.getPrototypeOf(member) === Date.prototype))
+      !delegates.has(member)
     ) {
       return this.adopted(member);
     }
@@ -3201,7 +3215,7 @@ export class Runtime extends PageHost<ZxProgram> {
             const input = read(a[2]);
             const value =
               typeof input === "object" && input !== null && !delegates.has(input)
-                ? this.fromHost(input)
+                ? this.adopted(input, null)
                 : input;
             const isPromise = isZxPromise(value);
             let awaited: ZxPromise;
@@ -3975,6 +3989,7 @@ for (const name of Object.getOwnPropertyNames(Date.prototype)) {
 // Top-level lexical bindings belong to the script realm, not to the global
 // object. Match the host's declaration protocol without adding public keys.
 const scriptNames = Object.create(null);
+
 function declareNames(...bindings: any[]) {
   for (let i = 0; i < bindings.length; i += 3) {
     if (Object.hasOwn(scriptNames, bindings[i])) {
@@ -3983,14 +3998,20 @@ function declareNames(...bindings: any[]) {
   }
   for (let i = 0; i < bindings.length; i += 3) {
     const [key, get, set] = bindings.slice(i, i + 3);
-    if (get !== undefined) Object.defineProperty(scriptNames, key, { get, set });
+    if (get !== undefined) {
+      Object.defineProperty(scriptNames, key, { get, set });
+    }
   }
 }
 
 function getProperty(obj, key) {
   if (obj === globalThis) {
-    if (key === "[[Declare]]") return declareNames;
-    if (key === "[[Names]]") return scriptNames;
+    if (key === "[[Declare]]") {
+      return declareNames;
+    }
+    if (key === "[[Names]]") {
+      return scriptNames;
+    }
   }
   // Array methods are shared data properties. The call supplies the receiver.
   if (Array.isArray(obj)) {
@@ -4251,7 +4272,9 @@ function valueOperation(id: number): ((...args: any[]) => unknown) | undefined {
     case VALUE_BUILTIN.PROPERTY_SET:
       return (...args) => {
         strictOperands(args, 4, true);
-        if (immutableIndex(args[0], args[1], delegates)) return 0;
+        if (immutableIndex(args[0], args[1], delegates)) {
+          return 0;
+        }
         return Number(Reflect.set(args[0], args[1], args[2], args[3]));
       };
     case VALUE_BUILTIN.PROPERTY_HAS:
