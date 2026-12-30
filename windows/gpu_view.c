@@ -12,6 +12,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* How long the CPU's frame outlives its last draw. The window keeps showing it, so
+ * an idle window gives it back and draws in full on the next scene or expose. */
+enum { CPU_FRAME_IDLE = 1000 };
+
 struct WindowsGpuView {
   ZxExecutor *executor;
   const GpuCapture *capture; /* the host keeps it current as the window moves */
@@ -77,6 +81,11 @@ static void open_render(void *payload) {
 }
 
 static void late_render(void *payload);
+
+static void idle_render(void *payload) {
+  WindowsGpuView *view = payload;
+  gpu_raster_release(view->raster);
+}
 
 /* Copies the rows of RECT (left, top, width, height; NULL: all) of the CPU's frame to
  * the window. */
@@ -147,7 +156,8 @@ static void render(WindowsGpuView *view, int late) {
       show = gpu_pace_due(&view->pace, scene, zx_executor_clock(), &hold);
     }
     if (scene && show) {
-      /* The CPU's frame outlives a present: an expose only shows it again. */
+      /* The CPU's frame outlives a present: an expose only shows it again, until
+       * idle_render released it. */
       result = view->raster ? gpu_raster_draw(view->raster, scene, 0)
                             : gpu_renderer_draw(view->renderer, scene, 0, force);
     }
@@ -164,8 +174,13 @@ static void render(WindowsGpuView *view, int late) {
       gpu_scene_destroy(view->scene);
       view->scene = next;
     }
-    zx_executor_alarm(view->executor, gpu_pace_next(&view->pace, view->scene, &hold),
-                      late_render, view);
+    double due = gpu_pace_next(&view->pace, view->scene, &hold);
+    if (!due && view->raster) {
+      zx_executor_alarm(view->executor, zx_executor_clock() + CPU_FRAME_IDLE,
+                        idle_render, view);
+    } else {
+      zx_executor_alarm(view->executor, due, late_render, view);
+    }
     int damage[4];
     if (view->raster) {
       int partial = result > 0 && !force && gpu_raster_damage(view->raster, damage);
