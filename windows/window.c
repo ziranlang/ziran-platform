@@ -52,7 +52,7 @@ const char *platform_media(const char *feature) {
   return NULL;
 }
 
-enum { EVENT_SLOTS = 256, WAKE_SLOTS = 8, CURSOR_KINDS = 6 };
+enum { EVENT_SLOTS = 256, WAKE_SLOTS = 8 };
 
 typedef struct {
   int mask, x, y;
@@ -529,6 +529,10 @@ static LRESULT CALLBACK window_procedure(HWND window, unsigned message, WPARAM w
     emit_at(PlatformRelease, lparam);
     return 0;
   case WM_RBUTTONDOWN:
+    return 0;
+  case WM_RBUTTONUP:
+    /* As in browsers on Windows, the menu comes when the button goes up. One that
+     * came with the press would take the release for a choice. */
     modifiers();
     emit_at(PlatformSecondary, lparam);
     return 0;
@@ -876,6 +880,52 @@ void platform_clipboard_read(void) {
 
 const char *platform_clipboard_text(void) {
   return win.paste ? win.paste : "";
+}
+
+int platform_clipboard_has_text(void) {
+  return IsClipboardFormatAvailable(CF_UNICODETEXT);
+}
+
+int platform_menu(int x, int y, const PlatformMenuItem *items, int count) {
+  HMENU menu = win.window ? CreatePopupMenu() : NULL;
+  if (!menu) {
+    return -1;
+  }
+  for (int i = 0; i < count; i++) {
+    if (!items[i].label) {
+      if (!AppendMenuW(menu, MF_SEPARATOR, 0, NULL)) {
+        DestroyMenu(menu);
+        return -1;
+      }
+      continue;
+    }
+    /* Windows puts what follows a tab at the right edge. */
+    char line[256];
+    snprintf(line, sizeof line, "%s%s%s", items[i].label, items[i].keys ? "\t" : "",
+             items[i].keys ? items[i].keys : "");
+    WCHAR *wide = zx_windows_wide(line);
+    int added =
+        wide && AppendMenuW(menu, MF_STRING | (items[i].disabled ? MF_GRAYED : 0),
+                            (UINT_PTR)i + 1, wide);
+    free(wide);
+    if (!added) {
+      DestroyMenu(menu);
+      return -1;
+    }
+  }
+  POINT at = {dpi_place_pixels(x, win.dpi), dpi_place_pixels(y, win.dpi)};
+  if (!ClientToScreen(win.window, &at)) {
+    DestroyMenu(menu);
+    return -1;
+  }
+  /* The menu holds the mouse and the keyboard until it closes; the window procedure
+   * queues what comes meanwhile. */
+  int chosen =
+      (int)TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, at.x,
+                            at.y, win.window, NULL);
+  DestroyMenu(menu);
+  modifiers();
+  return chosen > 0 && chosen <= count && !items[chosen - 1].disabled ? chosen - 1 : -1;
 }
 
 void platform_poll_with(int descriptor) {
