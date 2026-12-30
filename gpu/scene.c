@@ -1205,6 +1205,16 @@ int gpu_builder_glyph_image(GpuBuilder *b, GpuImage *mask, float x, float y, flo
                     (color == STYLE_TRANSPARENT ? 0 : style_background_alpha(color));
     return gpu_builder_image(b, mask, x, y, w, h, 0, tint, u0, v0, u1, v1);
   }
+  /* Identify a sample by its immutable mask and crop, as on a page. */
+  const float crop[4] = {u0, v0, u1, v1};
+  if (b->scene->capture.own_masks) {
+    int id = image_texture(b, mask);
+    if (id < 0) {
+      return 0;
+    }
+    b->source = mask->id ^ hash((const unsigned char *)crop, sizeof crop);
+    return quad(b, id, x, y, w, h, 0, 0, mask->mask + 1, c, crop);
+  }
   /* Android supplies cached label masks. Keep one placement per repeated mask
    * on the open page. A collision or a page change is harmless since we check
    * the current page's retained image before using its coordinates. */
@@ -1242,7 +1252,6 @@ int gpu_builder_glyph_image(GpuBuilder *b, GpuImage *mask, float x, float y, flo
                  (tx + u1 * mask->width) / GPU_ATLAS_EDGE, ty + v1 * mask->height};
   /* A new label can move every following mask on the page. Identify this
    * sample by its immutable mask and original crop, before atlas packing. */
-  const float crop[4] = {u0, v0, u1, v1};
   b->source = mask->id ^ hash((const unsigned char *)crop, sizeof crop);
   return quad(b, a->page, x, y, w, h, 0, 0, mask->mask + 1, c, uv);
 }
