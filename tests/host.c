@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "../files.h"
 #include "../streams.h"
+#include "../windows/refresh.h"
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -71,7 +72,19 @@ static void tree(void) {
   host_unmap(view, length);
 }
 
+static void frame_pacing(void) {
+  CHECK(windows_frame_ms(24000, 1001) == 1001.0 / 24);
+  CHECK(windows_frame_ms(60000, 1001) == 1001.0 / 60);
+  CHECK(windows_frame_ms(144, 1) == 1000.0 / 144);
+  CHECK(windows_frame_ms(540, 1) == 1000.0 / 540);
+  CHECK(!windows_frame_ms(0, 1) && !windows_frame_ms(1, 1) && !windows_frame_ms(60, 0));
+  CHECK(windows_fine_wait(1, 0) && windows_fine_wait(50, 1));
+  CHECK(!windows_fine_wait(0, 0) && windows_fine_wait(0, 1));
+  CHECK(!windows_fine_wait(51, 1) && !windows_fine_wait(-1, 1));
+}
+
 int main(void) {
+  frame_pacing();
   paths();
   stream_round_trip(0);
   stream_round_trip(8193);
