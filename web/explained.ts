@@ -1,7 +1,10 @@
 /** Leaves the engine when a program ends itself, as `os.exit` and `sys.exit` do. */
 export class ProgramEnd extends Error {
-  constructor(readonly status: number) {
+  readonly status: number;
+
+  constructor(status: number) {
     super(`the program ended itself with status ${status}`);
+    this.status = status;
   }
 }
 
