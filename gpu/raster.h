@@ -23,6 +23,10 @@ const uint32_t *gpu_raster_pixels(const GpuRaster *, int *width, int *height);
 int gpu_raster_damage(const GpuRaster *, int rect[4]);
 /* Frees the layers of opacity groups until a scene needs them again. */
 void gpu_raster_trim(GpuRaster *);
+/* Frees the frame, the layers and what the next draw compares with, for a window
+ * that keeps showing the frame without it. gpu_raster_pixels returns NULL until the
+ * next draw, which draws the whole frame. */
+void gpu_raster_release(GpuRaster *);
 const char *gpu_raster_error(const GpuRaster *);
 void gpu_raster_destroy(GpuRaster *);
 #endif

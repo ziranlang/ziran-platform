@@ -2,7 +2,8 @@
  * simple fragment programs compute, for the same pixels, and blends as its blend
  * state does, so the two agree to a step or two of rounding (tests/gpu_raster_test.c
  * holds them to that). Clip settling and damage follow renderer.c as well; a frame
- * here always keeps its last contents, as a buffer of age 1 does there. */
+ * here keeps its last contents, as a buffer of age 1 does there, until
+ * gpu_raster_release drops it. */
 #include "effect_cpu.h"
 #include "raster.h"
 #include "internal.h"
@@ -940,7 +941,7 @@ void gpu_raster_trim(GpuRaster *r) {
   }
 }
 
-void gpu_raster_destroy(GpuRaster *r) {
+void gpu_raster_release(GpuRaster *r) {
   if (!r) {
     return;
   }
@@ -949,6 +950,18 @@ void gpu_raster_destroy(GpuRaster *r) {
   free(r->previous);
   free(r->keys);
   free(r->match);
+  r->frame = NULL;
+  r->previous = NULL;
+  r->keys = NULL;
+  r->match = NULL;
+  r->frame_w = r->frame_h = 0;
+  r->previous_count = r->previous_capacity = r->keys_capacity = r->match_capacity = 0;
+  r->damaged = 0;
+  gpu_raster_forget(r);
+}
+
+void gpu_raster_destroy(GpuRaster *r) {
+  gpu_raster_release(r);
   free(r);
 }
 
