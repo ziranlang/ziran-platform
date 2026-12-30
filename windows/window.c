@@ -522,12 +522,17 @@ static LRESULT CALLBACK window_procedure(HWND window, unsigned message, WPARAM w
     emit(PlatformLeave, 0, 0, 0, NULL);
     return 0;
   case WM_LBUTTONDOWN:
+    /* Keep receiving drag and release events outside the client area. */
+    SetCapture(window);
     modifiers();
     emit_at(PlatformClick, lparam);
     return 0;
   case WM_LBUTTONUP:
     modifiers();
     emit_at(PlatformRelease, lparam);
+    if (GetCapture() == window) {
+      ReleaseCapture();
+    }
     return 0;
   case WM_RBUTTONDOWN:
     return 0;
