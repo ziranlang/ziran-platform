@@ -269,11 +269,6 @@ if (
 const tooDeepText = "stack overflow (function call depth exceeded)";
 const tracedFrames = 12;
 const engineTooDeepText = "Maximum call stack size exceeded";
-// Node installs undici's fetch classes lazily. Evaluating them after program
-// code has poisoned the shared Array.prototype breaks the lazy loader, so
-// capture the constructors while the host is still untouched.
-const hostResponse = typeof Response !== "undefined" ? Response : (undefined as any);
-const hostHeaders = typeof Headers !== "undefined" ? Headers : (undefined as any);
 const stringDescriptors: PropertyDescriptorMap = Object.getOwnPropertyDescriptors(
   String.prototype
 );
@@ -4168,39 +4163,9 @@ function adaptProperty(obj, key, value) {
     }
     return timer;
   }
-  // DOM methods check their receiver, whereas ZX calls pass only arguments. Those of a
-  // window use it when they get none, and each of them is one function.
-  return typeof member === "function" &&
-    key !== "constructor" &&
-    !proxy &&
-    !obj[realmPrototype] &&
-    (obj instanceof Promise ||
-      obj instanceof Error ||
-      (typeof DOMParser !== "undefined" && obj instanceof DOMParser) ||
-      (typeof Node !== "undefined" && obj instanceof Node) ||
-      (typeof NodeList !== "undefined" && obj instanceof NodeList) ||
-      (typeof TreeWalker !== "undefined" && obj instanceof TreeWalker) ||
-      (typeof NodeIterator !== "undefined" && obj instanceof NodeIterator) ||
-      (typeof DOMTokenList !== "undefined" && obj instanceof DOMTokenList) ||
-      (typeof History !== "undefined" && obj instanceof History) ||
-      (typeof Location !== "undefined" && obj instanceof Location) ||
-      (typeof Storage !== "undefined" && obj instanceof Storage) ||
-      (typeof CanvasRenderingContext2D !== "undefined" &&
-        obj instanceof CanvasRenderingContext2D) ||
-      (typeof CanvasGradient !== "undefined" && obj instanceof CanvasGradient) ||
-      (typeof Crypto !== "undefined" && obj instanceof Crypto) ||
-      (typeof WebSocket !== "undefined" && obj instanceof WebSocket) ||
-      (typeof ResizeObserver !== "undefined" && obj instanceof ResizeObserver) ||
-      (typeof IntersectionObserver !== "undefined" &&
-        obj instanceof IntersectionObserver) ||
-      (typeof MutationObserver !== "undefined" && obj instanceof MutationObserver) ||
-      (typeof AbortController !== "undefined" && obj instanceof AbortController) ||
-      (typeof Event !== "undefined" && obj instanceof Event) ||
-      (typeof DataTransfer !== "undefined" && obj instanceof DataTransfer) ||
-      (hostResponse && obj instanceof hostResponse) ||
-      (hostHeaders && obj instanceof hostHeaders))
-    ? member.bind(obj)
-    : member;
+  // A property read preserves identity. Method calls supply the receiver,
+  // and extracted methods must check the receiver chosen by their caller.
+  return member;
 }
 
 function setProperty(obj, key, value) {
