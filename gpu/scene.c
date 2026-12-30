@@ -3099,7 +3099,10 @@ static int bars(GpuBuilder *b, const App *a, int after, const Slide *ending) {
     if (s->after != after) {
       continue;
     }
-    if (!gpu_builder_push(b, NULL, &s->clip)) {
+    if (!gpu_builder_push(b, NULL, &s->clip) ||
+        (s->track.w > 0 &&
+         !gpu_builder_round_fill(b, s->track.x, s->track.y, s->track.w, s->track.h, 0,
+                                 s->track_color))) {
       return 0;
     }
     /* Keep the track fixed. Only the thumb shares the closing list's glide or
@@ -3116,7 +3119,7 @@ static int bars(GpuBuilder *b, const App *a, int after, const Slide *ending) {
       memcpy(thumb->thumb, s->travel, sizeof thumb->thumb);
     }
     size_t first = b->scene->vertex_count;
-    if (!gpu_builder_round_fill(b, s->x, s->y, s->w, s->h, 0, s->color) ||
+    if (!gpu_builder_round_fill(b, s->x, s->y, s->w, s->h, s->radius, s->color) ||
         !fade_vertices(b, first, b->scene->time, s->fade_from, s->fade_to, 1)) {
       return 0;
     }
