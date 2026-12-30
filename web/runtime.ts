@@ -905,9 +905,34 @@ export class Runtime extends PageHost<ZxProgram> {
       !Array.isArray(value) &&
       !objectStates.get(value)?.made
     ) {
-      return this.fromHost(value);
+      return this.adopted(value);
     }
     return value;
+  }
+
+  // What makes a Date of the browser one of the program, once that has any.
+  private dates?: { key: unknown; parent: object };
+
+  private datesOf(key: unknown, parent: object) {
+    for (;;) {
+      const next = this.prototypeOf(parent);
+      if (next === null || next === this.objectPrototype) {
+        return { key, parent };
+      }
+      parent = next as object;
+    }
+  }
+
+  // A value from the browser: its promises and dates become those of the program.
+  private adopted(value: unknown) {
+    if (this.dates && value instanceof Date && !objectStates.has(value)) {
+      const { key, parent } = this.dates;
+      const time = value.getTime();
+      Object.setPrototypeOf(value, parent);
+      setObjectState([value, key, "Date", time], this);
+      return value;
+    }
+    return this.fromHost(value);
   }
 
   private stderrLine = "";
@@ -1082,6 +1107,9 @@ export class Runtime extends PageHost<ZxProgram> {
         case VALUE_BUILTIN.EXOTIC_STATE:
           return delegateStates.get(Object(args[0]));
         case VALUE_BUILTIN.STATE_SET:
+          if (args[2] === "Date" && args.length === 5) {
+            this.dates ??= this.datesOf(args[1], args[4] as object);
+          }
           return setObjectState(args, this);
         case VALUE_BUILTIN.STATE_GET: {
           const state = objectStates.get(Object(args[0]));
@@ -2248,9 +2276,10 @@ export class Runtime extends PageHost<ZxProgram> {
       member !== null &&
       !delegates.has(member) &&
       !isZxPromise(member) &&
-      this.prototypeOf(member) === this.promises.promiseConstructor.prototype
+      (this.prototypeOf(member) === this.promises.promiseConstructor.prototype ||
+        (this.dates && Object.getPrototypeOf(member) === Date.prototype))
     ) {
-      return this.fromHost(member);
+      return this.adopted(member);
     }
     // The page exposes host constructors through document.defaultView. Resolve
     // the actual value so aliases work and guest replacements stay observable.
@@ -3622,12 +3651,25 @@ const publicFunctions = new WeakMap<Function, Function>();
 type ActiveCall = { fn: Function; parent?: ActiveCall };
 let activeCall: ActiveCall | undefined;
 
+function isHostDate(value: unknown): value is Date {
+  try {
+    Date.prototype.getTime.call(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function setObjectState(args: unknown[], runtime: StateRuntime) {
   const [target, key, name, value, parent] = args;
   const plain = (item: unknown) =>
     typeof item === "object" && item !== null && !Array.isArray(item);
   if (args.length === 5 && target === undefined && Object(parent) === parent) {
-    const made = Object.create(parent as object);
+    // The browser's own interfaces, such as IndexedDB, take only a Date of the browser.
+    const made =
+      name === "Date"
+        ? Object.setPrototypeOf(new Date(NaN), parent as object)
+        : Object.create(parent as object);
     setObjectState([made, key, name, value], runtime);
     objectStates.get(made)!.made = true;
     return made;
@@ -3645,6 +3687,9 @@ function setObjectState(args: unknown[], runtime: StateRuntime) {
     throw TypeError("the object already has a state of another module");
   }
   objectStates.set(target as object, { key, name, value, runtime, made: false });
+  if (name === "Date" && isHostDate(target)) {
+    Date.prototype.setTime.call(target, value as number);
+  }
   return undefined;
 }
 
