@@ -157,6 +157,57 @@ const bufferResizable = Object.getOwnPropertyDescriptor(
 const { values, entries, keys, fill, includes, with: withValue } = typed;
 const { from, of } = Uint8Array;
 
+// The storage stays fixed after transfer. Keep the bit on the buffer so every
+// view, including subarrays, sees the same write restriction.
+let immutableBuffers: WeakSet<ArrayBuffer> | undefined;
+const byteLength = Object.getOwnPropertyDescriptor(
+  ArrayBuffer.prototype,
+  "byteLength"
+).get;
+export const immutableBufferMethods = {
+  transferToImmutable(this: ArrayBuffer, ...args: [number?]) {
+    if (immutableBuffers?.has(this)) throw new TypeError("immutable ArrayBuffer");
+    const buffer = Reflect.apply(
+      ArrayBuffer.prototype.transferToFixedLength,
+      this,
+      args
+    );
+    (immutableBuffers ??= new WeakSet()).add(buffer);
+    return buffer;
+  },
+  immutable(this: ArrayBuffer) {
+    Reflect.apply(byteLength, this, []);
+    return immutableBuffers?.has(this) ?? false;
+  }
+};
+
+export function immutableIndex(
+  target: object,
+  key: PropertyKey,
+  proxies: WeakSet<object>
+) {
+  if (
+    !immutableBuffers ||
+    typeof key === "symbol" ||
+    (typeof key === "string" && key !== "-0" && String(+key) !== key)
+  ) {
+    return false;
+  }
+  // An intervening data property or accessor handles the request itself. A
+  // proxy's own trap must be the first observable operation on that object.
+  for (
+    let item = target;
+    item && !proxies.has(item);
+    item = Object.getPrototypeOf(item)
+  ) {
+    if (ArrayBuffer.isView(item) && Reflect.apply(typedName, item, []) !== undefined) {
+      return immutableBuffers.has(Reflect.apply(typedBuffer, item, []));
+    }
+    if (Object.hasOwn(item, key)) return false;
+  }
+  return false;
+}
+
 function lengthOf(view: unknown): number {
   return Reflect.apply(typedLength, view, []);
 }

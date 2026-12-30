@@ -1,3 +1,5 @@
+import { immutableBufferMethods } from "./views.ts";
+
 // The methods that an image registers for its plain values (METHOD_DEFINE), as
 // zx-runtime's methods.h keeps them. The browser's own values already have them, so
 // a call only comes here for the methods of texts that make a RegExp, which has to be
@@ -106,6 +108,11 @@ export class Methods {
     } else if (own && kind >= BUFFERS && kind < BUFFERS + 15) {
       const Own = own.constructor as new (...args: unknown[]) => object;
       found.push("construct", 0, class extends Own {});
+      if (kind === BUFFERS) {
+        for (const [name, method] of Object.entries(immutableBufferMethods)) {
+          found.push(name, 0, method);
+        }
+      }
     }
     for (const { name, core, other } of this.entries.values()) {
       const owner =

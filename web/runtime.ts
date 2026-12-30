@@ -45,6 +45,7 @@ import { ownParent } from "./own-values.ts";
 import {
   DataView,
   bufferConstructor,
+  immutableIndex,
   numericViews,
   numericViewConstructors,
   setViewIndex,
@@ -555,6 +556,7 @@ export class Runtime extends PageHost<ZxProgram> {
     } = {}
   ) {
     super(program, host);
+    this.trackCallers = program.strings.includes("SloppyFunctions");
     this.collector = host.collector;
     const runtime = this;
     if (program.parents) {
@@ -693,7 +695,10 @@ export class Runtime extends PageHost<ZxProgram> {
     Object.defineProperty(this.objectConstructor, "getPrototypeOf", {
       value: this.builtin(103)
     });
-    if (program.strings.includes("[[language]]") && typeof document !== "undefined") {
+    if (
+      program.strings.includes("[[language]]") &&
+      (this.hostScope || typeof document !== "undefined")
+    ) {
       this.nameGlobals();
     }
     Object.defineProperties(this.objectConstructor, {
@@ -777,7 +782,7 @@ export class Runtime extends PageHost<ZxProgram> {
     return value !== undefined &&
       typeof key === "string" &&
       this.pageGlobals.get(key) === value
-      ? (document as any)["[[language]]"]?.(key)
+      ? ((this.hostScope ?? document) as any)["[[language]]"]?.(key)
       : undefined;
   }
   // Error.prototype.stack: errors tell their trace, and a write gives an object its own.
@@ -1522,6 +1527,7 @@ export class Runtime extends PageHost<ZxProgram> {
             name: { value: body.name, configurable: true },
             length: { value: length, configurable: true }
           });
+          if (this.trackCallers) publicFunctions.set(body, wrapped);
           keepFacts(wrapped, { name: wrapped.name, arity: publicArity, runtime: this });
           return wrapped;
         }
@@ -1967,7 +1973,7 @@ export class Runtime extends PageHost<ZxProgram> {
           if (!this.documentLookup) {
             return undefined;
           }
-          return document;
+          return this.hostScope ?? document;
         case 54:
         case 55:
           if (args.length !== 1 || typeof args[0] !== "string") {
@@ -2318,6 +2324,12 @@ export class Runtime extends PageHost<ZxProgram> {
         };
   }
 
+  // The host ABI resolves globals through defaultView in either kind of agent.
+  private readonly hostScope =
+    typeof document === "undefined" && typeof self !== "undefined"
+      ? { defaultView: self }
+      : undefined;
+  private readonly trackCallers: boolean;
   private readonly directFunctions = new Map<number, Function>();
 
   direct(id: number) {
@@ -2502,9 +2514,23 @@ export class Runtime extends PageHost<ZxProgram> {
         ? ""
         : recorded;
     const async = target.result === ASYNC_RESULT;
-    const fn: any = async
+    let fn: any = async
       ? (...args) => this.schedule(frame(args, true))
       : this.synchronousFunction(id, captures, !lambda);
+    if (!async && this.trackCallers) {
+      // Keep strict frames too. They hide their caller from sloppy callees.
+      fn = new Proxy(fn, {
+        apply(target, receiver, args) {
+          const parent = activeCall;
+          activeCall = { fn: publicFunctions.get(fn) ?? fn, parent };
+          try {
+            return Reflect.apply(target, receiver, args);
+          } finally {
+            activeCall = parent;
+          }
+        }
+      });
+    }
     if (async) {
       // The tag and constructor are inherited and may be redefined there.
       Object.setPrototypeOf(fn, this.asyncFunctionPrototype);
@@ -2862,8 +2888,9 @@ export class Runtime extends PageHost<ZxProgram> {
               throw Error("invalid native reference");
             }
             if (name === "html.document") {
-              // The page's own document is the platform's html.document.
-              write(a[1], () => (this.documentLookup ? document : undefined));
+              write(a[1], () =>
+                this.documentLookup ? (this.hostScope ?? document) : undefined
+              );
               break;
             }
             if (!this.native) {
@@ -3590,6 +3617,9 @@ const objectStates = new WeakMap<
 
 // The key of the state that marks a sloppy function.
 const sloppyFunctions = {};
+const publicFunctions = new WeakMap<Function, Function>();
+type ActiveCall = { fn: Function; parent?: ActiveCall };
+let activeCall: ActiveCall | undefined;
 
 function setObjectState(args: unknown[], runtime: StateRuntime) {
   const [target, key, name, value, parent] = args;
@@ -3901,7 +3931,26 @@ for (const name of Object.getOwnPropertyNames(Date.prototype)) {
   dateSetters.set(setter, method);
 }
 
+// Top-level lexical bindings belong to the script realm, not to the global
+// object. Match the host's declaration protocol without adding public keys.
+const scriptNames = Object.create(null);
+function declareNames(...bindings: any[]) {
+  for (let i = 0; i < bindings.length; i += 3) {
+    if (Object.hasOwn(scriptNames, bindings[i])) {
+      throw new SyntaxError(`Identifier '${bindings[i]}' has already been declared`);
+    }
+  }
+  for (let i = 0; i < bindings.length; i += 3) {
+    const [key, get, set] = bindings.slice(i, i + 3);
+    if (get !== undefined) Object.defineProperty(scriptNames, key, { get, set });
+  }
+}
+
 function getProperty(obj, key) {
+  if (obj === globalThis) {
+    if (key === "[[Declare]]") return declareNames;
+    if (key === "[[Names]]") return scriptNames;
+  }
   // Array methods are shared data properties. The call supplies the receiver.
   if (Array.isArray(obj)) {
     return obj[key];
@@ -3913,6 +3962,16 @@ function getProperty(obj, key) {
     objectStates.get(obj)?.key === sloppyFunctions &&
     !Object.hasOwn(obj, key)
   ) {
+    if (key === "caller") {
+      for (let frame = activeCall; frame; frame = frame.parent) {
+        if (frame.fn === obj) {
+          const caller = frame.parent?.fn;
+          return caller && objectStates.get(caller)?.key === sloppyFunctions
+            ? caller
+            : null;
+        }
+      }
+    }
     return null;
   }
   // Ordinary data reads and ZX functions need no browser receiver adapter.
@@ -4099,6 +4158,9 @@ function adaptProperty(obj, key, value) {
 }
 
 function setProperty(obj, key, value) {
+  if (immutableIndex(obj, key, delegates)) {
+    throw new TypeError("immutable typed array");
+  }
   if (
     ArrayBuffer.isView(obj) &&
     (typeof key === "number" || typeof key === "string") &&
@@ -4190,6 +4252,7 @@ function valueOperation(id: number): ((...args: any[]) => unknown) | undefined {
     case VALUE_BUILTIN.PROPERTY_SET:
       return (...args) => {
         strictOperands(args, 4, true);
+        if (immutableIndex(args[0], args[1], delegates)) return 0;
         return Number(Reflect.set(args[0], args[1], args[2], args[3]));
       };
     case VALUE_BUILTIN.PROPERTY_HAS:
