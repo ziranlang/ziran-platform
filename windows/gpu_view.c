@@ -380,7 +380,10 @@ int windows_gpu_view_draw(WindowsGpuView *view, const App *app, int exposed,
   view->moving = moving;
   GpuScene *next = NULL;
   if (changed) {
-    next = windows_gpu_capture_scene(app, view->capture, error, capacity);
+    /* Glyph pages would copy the text masks the CPU can read in place. */
+    GpuCapture capture = *view->capture;
+    capture.own_masks = view->cpu;
+    next = windows_gpu_capture_scene(app, &capture, error, capacity);
     if (!next) {
       view->damage.valid = 0;
       return -1;
