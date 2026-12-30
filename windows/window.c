@@ -85,7 +85,12 @@ static struct {
   int wake[WAKE_SLOTS], wake_count;
   char **drops;
   int drop_count, drop_capacity;
+  int sizing;  /* between WM_ENTERSIZEMOVE and WM_EXITSIZEMOVE */
+  int pumping; /* wait_for_events is dispatching, so the UI is between events */
+  int live;    /* platform_live_resize is drawing */
 } win;
+
+void (*platform_live_resize)(int width, int height);
 
 static _Noreturn void die_windows(const char *message) {
   fprintf(stderr, "windows: %s\n", message);
@@ -107,6 +112,19 @@ static char *copy_text(const char *text) {
 }
 
 static void emit(int mask, int x, int y, unsigned long keysym, const char *text) {
+  /* Only the newest size and one expose matter: a drag of the window's frame sends
+   * a size for every step of the pointer, and the UI would lay out each in turn. */
+  if (mask == PlatformResize || mask == PlatformExpose) {
+    for (int i = 0; i < win.count; i++) {
+      EventRecord *queued = &win.events[(win.first + i) % EVENT_SLOTS];
+      if (queued->mask == mask) {
+        queued->x = x;
+        queued->y = y;
+        queued->modifiers = win.modifiers;
+        return;
+      }
+    }
+  }
   if (win.count == EVENT_SLOTS) {
     return;
   }
@@ -303,12 +321,12 @@ static void character(WCHAR unit) {
 
 /* Tells the renderer about the window's pixels and display, and the UI about its
  * size in layout units. When only the pixels or the text settings changed, the UI
- * has nothing to lay out again and just draws. */
-static void measure_window(void) {
+ * has nothing to lay out again and just draws. Whether anything changed. */
+static int measure_window(void) {
   RECT client;
   if (!win.window || !GetClientRect(win.window, &client) || client.right <= 0 ||
       client.bottom <= 0) {
-    return;
+    return 0;
   }
   int redraw =
       windows_capture_window(win.dpi / 96.f, client.right, client.bottom,
@@ -326,9 +344,12 @@ static void measure_window(void) {
     win.h = height;
     modifiers();
     emit(PlatformResize, width, height, 0, NULL);
-  } else if (redraw) {
+    return 1;
+  }
+  if (redraw) {
     emit(PlatformExpose, 0, 0, 0, NULL);
   }
+  return redraw;
 }
 
 /* The outer size of a window whose client area is WIDTH by HEIGHT layout units. */
@@ -462,8 +483,20 @@ static LRESULT CALLBACK window_procedure(HWND window, unsigned message, WPARAM w
         win.maximized = maximized;
         emit(PlatformWindowState, maximized ? PlatformStateMaximized : 0, 0, 0, NULL);
       }
-      measure_window();
+      /* While the frame is dragged, Windows' size loop holds the thread and the UI
+       * loop waits. Chromium lays out and paints each size inside the loop and
+       * presents it before the loop shows the window at that size; so does this.
+       * Not when the UI itself caused the size (platform_apply) or is drawing. */
+      if (measure_window() && win.sizing && win.pumping && !win.live &&
+          platform_live_resize) {
+        win.live = 1;
+        platform_live_resize(win.w, win.h);
+        win.live = 0;
+      }
     }
+    return 0;
+  case WM_ENTERSIZEMOVE:
+    win.sizing = 1;
     return 0;
   case WM_GETDPISCALEDSIZE:
     /* Windows would scale the outer size; keep the client's layout size instead. */
@@ -480,7 +513,9 @@ static LRESULT CALLBACK window_procedure(HWND window, unsigned message, WPARAM w
     measure_window();
     return 0;
   }
-  case WM_EXITSIZEMOVE:  /* perhaps on a display with another panel */
+  case WM_EXITSIZEMOVE: /* perhaps on a display with another panel */
+    win.sizing = 0;
+    /* fall through */
   case WM_DISPLAYCHANGE: /* perhaps with the panel turned */
   case WM_SETTINGCHANGE: /* perhaps the ClearType settings */
     measure_window();
@@ -829,7 +864,8 @@ int platform_apply(const App *a) {
 
 void platform_redraw(const App *a) {
   char error[256];
-  if (windows_gpu_view_draw(win.gpu, a, 0, error, sizeof error) < 0) {
+  /* Inside the size loop the frame must be on the window before WM_SIZE returns. */
+  if (windows_gpu_view_draw(win.gpu, a, win.live ? 2 : 0, error, sizeof error) < 0) {
     fprintf(stderr, "windows: GPU frame failed: %s\n", error);
     exit(1);
   }
@@ -1000,10 +1036,13 @@ static int wait_for_events(int timeout_ms, const HANDLE *handles, int count) {
                                   QS_ALLINPUT | QS_ALLPOSTMESSAGE, MWMO_INPUTAVAILABLE);
   if (result == WAIT_OBJECT_0 + (DWORD)count) {
     MSG message;
+    int pumping = win.pumping;
+    win.pumping = 1;
     while (PeekMessageW(&message, NULL, 0, 0, PM_REMOVE)) {
       TranslateMessage(&message);
       DispatchMessageW(&message);
     }
+    win.pumping = pumping;
     return 1;
   }
   if (result - WAIT_OBJECT_0 < (DWORD)count) {
