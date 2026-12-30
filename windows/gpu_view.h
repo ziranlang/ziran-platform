@@ -15,6 +15,6 @@ int windows_gpu_view_draw(WindowsGpuView *, const App *, int exposed, char *, si
 /* Views that OWNER drives stop until the next scene. Returns the moment they show. */
 double windows_gpu_view_hold(WindowsGpuView *, int owner);
 void windows_gpu_view_present(WindowsGpuView *);
-void windows_gpu_view_invalidate(WindowsGpuView *);
+void windows_gpu_view_invalidate(WindowsGpuView *, int display_changed);
 void windows_gpu_view_close(WindowsGpuView *);
 #endif

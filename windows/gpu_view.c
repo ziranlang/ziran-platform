@@ -1,11 +1,13 @@
 #include "gpu_view.h"
 #include "gpu_capture.h"
+#include "refresh.h"
 #include "../../bundle_format.h"
 #include "../../platform.h"
 #include "../../runtime/threading.h"
 #include "../gpu/pace.h"
 #include "../gpu/raster.h"
 #include "../../ui/damage.h"
+#include "../../zx/frames.h"
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,7 +26,9 @@ struct WindowsGpuView {
   GpuRaster *raster; /* instead of CONTEXT and RENDERER */
   GpuScene *scene;
   GpuPace pace;
-  int moving; /* the last scene had moving views */
+  HMONITOR monitor; /* whose refresh INTERVAL is */
+  double interval;  /* for PACE, under LOCK */
+  int moving;       /* the last scene had moving views */
   char failure[256];
   pthread_mutex_t lock;
   GpuScene *pending, **discard;
@@ -131,6 +135,7 @@ static void render(WindowsGpuView *view, int late) {
   int force = view->force, failed = view->failed;
   GpuHold hold = view->hold;
   COLORREF gutter = view->gutter;
+  view->pace.interval = view->interval;
   view->pending = NULL;
   view->force = view->queued = 0;
   take_discards(view, &discard, &discards);
@@ -228,6 +233,67 @@ static void close_render(void *payload) {
   windows_gpu_close(view->context);
 }
 
+/* Milliseconds between two refreshes of MONITOR, 0 when Windows does not say. The
+ * display configuration has the exact rate (59.94 Hz, not 59); the display mode only
+ * whole hertz. */
+static double monitor_interval(HMONITOR monitor) {
+  MONITORINFOEXW info = {.cbSize = sizeof info};
+  if (!monitor || !GetMonitorInfoW(monitor, (MONITORINFO *)&info)) {
+    return 0;
+  }
+  double interval = 0;
+  UINT32 paths = 0, modes = 0;
+  if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &paths, &modes) ==
+          ERROR_SUCCESS &&
+      paths && modes) {
+    DISPLAYCONFIG_PATH_INFO *path = calloc(paths, sizeof *path);
+    DISPLAYCONFIG_MODE_INFO *mode = calloc(modes, sizeof *mode);
+    if (path && mode &&
+        QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &paths, path, &modes, mode, NULL) ==
+            ERROR_SUCCESS) {
+      for (UINT32 i = 0; i < paths && !interval; i++) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME source = {
+            .header = {.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                       .size = sizeof source,
+                       .adapterId = path[i].sourceInfo.adapterId,
+                       .id = path[i].sourceInfo.id}};
+        DISPLAYCONFIG_RATIONAL rate = path[i].targetInfo.refreshRate;
+        double ms = windows_frame_ms(rate.Numerator, rate.Denominator);
+        if (ms && DisplayConfigGetDeviceInfo(&source.header) == ERROR_SUCCESS &&
+            !wcscmp(source.viewGdiDeviceName, info.szDevice)) {
+          interval = ms;
+        }
+      }
+    }
+    free(path);
+    free(mode);
+  }
+  DEVMODEW current = {.dmSize = sizeof current};
+  if (!interval &&
+      EnumDisplaySettingsW(info.szDevice, ENUM_CURRENT_SETTINGS, &current)) {
+    interval = windows_frame_ms(current.dmDisplayFrequency, 1);
+  }
+  return interval;
+}
+
+/* Frames follow the refresh of the monitor that shows most of the window: the render
+ * thread's pace, and the UI's tick through zx_ui_frame_interval. */
+static void follow_monitor(WindowsGpuView *view, int force) {
+  HMONITOR monitor = MonitorFromWindow(view->window, MONITOR_DEFAULTTONEAREST);
+  if (!force && monitor == view->monitor) {
+    return;
+  }
+  view->monitor = monitor;
+  double interval = monitor_interval(monitor);
+  if (!interval) {
+    interval = 1000.0 / 60;
+  }
+  pthread_mutex_lock(&view->lock);
+  view->interval = interval;
+  pthread_mutex_unlock(&view->lock);
+  zx_ui_frame_interval(interval);
+}
+
 static int queue_draw(WindowsGpuView *view) {
   if (view->queued) {
     return 0;
@@ -281,7 +347,7 @@ WindowsGpuView *windows_gpu_view_open(HWND window, const GpuCapture *capture,
     return NULL;
   }
   pthread_mutex_init(&view->lock, NULL);
-  view->pace.interval = 1000.0 / 60;
+  view->pace.interval = view->interval = 1000.0 / 60;
   ZxExecutorConfig config = {.workers = 1, .capacity = 2, .name = "zx-render"};
   view->executor = zx_executor_create(&config);
   if (!view->executor) {
@@ -323,6 +389,7 @@ int windows_gpu_view_draw(WindowsGpuView *view, const App *app, int exposed,
   if (failed) {
     return -1;
   }
+  follow_monitor(view, 0);
   AppClip damage;
   int changed = ui_damage_update(&view->damage, app, &damage);
   /* Moving views may have left the places of the last scene. */
@@ -399,9 +466,12 @@ void windows_gpu_view_present(WindowsGpuView *view) {
   pthread_mutex_unlock(&view->lock);
 }
 
-void windows_gpu_view_invalidate(WindowsGpuView *view) {
+void windows_gpu_view_invalidate(WindowsGpuView *view, int display_changed) {
   if (view) {
     view->damage.valid = 0;
+    if (display_changed) {
+      follow_monitor(view, 1);
+    }
   }
 }
 

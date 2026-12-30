@@ -434,7 +434,7 @@ function translate(text: string, options: number) {
       // The browser itself ends a loop as ECMAScript wants.
       const plus = /^\(\?:\(\)\|\(\)\(\?#\+\)\)/.exec(rest);
       const check =
-        /^\(\?\((?:\?!\(\?C'G\d+,\d+'\)\)\(\?C1\)|\?=\(\?C'G\d+,\d+'\)\)\(\?\(\?=\(\?C1\)\)\(\?!\)\)\|\(\?C1\))\)/.exec(
+        /^\(\?\((?:\?[!=]\(\?C'G\d+,\d+'\)\)\(\?C1\)|\?=\(\?C'G\d+,\d+'\)\)\(\?\(\?=\(\?C1\)\)\(\?!\)\)\|\(\?C1\))\)/.exec(
           rest
         );
       const surrogate = /^\(\?C'U(\d+)-(\d+)'\)\\x\{fffd\}/.exec(rest);

@@ -6,6 +6,7 @@
 #include "fonts.h"
 #include "gpu_capture.h"
 #include "gpu_view.h"
+#include "refresh.h"
 #include "host.h"
 #include <io.h>
 #include <imm.h>
@@ -335,7 +336,7 @@ static int measure_window(void) {
     die_windows("DirectWrite has no text settings for this display");
   }
   if (redraw) {
-    windows_gpu_view_invalidate(win.gpu);
+    windows_gpu_view_invalidate(win.gpu, 0);
   }
   int width = dpi_units(client.right, win.dpi);
   int height = dpi_units(client.bottom, win.dpi);
@@ -518,6 +519,9 @@ static LRESULT CALLBACK window_procedure(HWND window, unsigned message, WPARAM w
     /* fall through */
   case WM_DISPLAYCHANGE: /* perhaps with the panel turned */
   case WM_SETTINGCHANGE: /* perhaps the ClearType settings */
+    if (message == WM_DISPLAYCHANGE) {
+      windows_gpu_view_invalidate(win.gpu, 1);
+    }
     measure_window();
     /* Or the theme (ImmersiveColorSet) or the animation of windows. */
     if (message == WM_SETTINGCHANGE &&
@@ -1025,11 +1029,55 @@ int platform_window_visible(int visible) {
   return 1;
 }
 
+static void fine_timer(int timeout_ms);
+
+/* Fatal exits can bypass platform_close. Releasing twice is harmless because
+ * fine_timer tracks whether timeBeginPeriod succeeded. */
+static void release_fine_timer(void) {
+  fine_timer(-1);
+}
+
+/* Windows ends timed waits on its timer tick, 15.6 ms unless a program asks for
+ * finer: a frame due in 7 ms would wait 16. While the UI waits for frames, ask for
+ * 1 ms (winmm, loaded on first use); give it back once it waits longer than
+ * 50 ms or only for input, since a fine tick costs power. */
+static void fine_timer(int timeout_ms) {
+  typedef UINT(WINAPI * PeriodFn)(UINT);
+  static PeriodFn begin, end;
+  static int loaded, held;
+  int want = windows_fine_wait(timeout_ms, held);
+  if (want == held) {
+    return;
+  }
+  if (!loaded) {
+    loaded = 1;
+    HMODULE winmm = LoadLibraryExW(L"winmm.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (winmm) {
+      begin = (PeriodFn)(void (*)(void))GetProcAddress(winmm, "timeBeginPeriod");
+      end = (PeriodFn)(void (*)(void))GetProcAddress(winmm, "timeEndPeriod");
+      if (!begin || !end || atexit(release_fine_timer) != 0) {
+        begin = end = NULL;
+        FreeLibrary(winmm);
+      }
+    }
+  }
+  if (!begin || !end) {
+    return;
+  }
+  if (!want) {
+    end(1);
+    held = 0;
+  } else if (!begin(1)) { /* TIMERR_NOERROR */
+    held = 1;
+  }
+}
+
 /* Wait for window messages, the timeout or a wake handle; then pump every
  * pending message. Sockets do not signal through MsgWaitForMultipleObjectsEx
  * without a WSA event, so a socket descriptor degrades to timeout polling
  * until the runner wiring work gives them a real wake. */
 static int wait_for_events(int timeout_ms, const HANDLE *handles, int count) {
+  fine_timer(timeout_ms);
   DWORD span = timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms;
   DWORD result =
       MsgWaitForMultipleObjectsEx((DWORD)count, handles, span,
@@ -1128,6 +1176,7 @@ int platform_poll(int timeout_ms, int *x, int *y, unsigned long *keysym, char *t
 }
 
 void platform_close(void) {
+  release_fine_timer();
   windows_gpu_view_close(win.gpu);
   windows_capture_close();
   if (win.window && IsWindow(win.window)) {

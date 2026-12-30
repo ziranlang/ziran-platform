@@ -175,10 +175,15 @@ export function requireDocument(program: ZxProgram, bindings: WebBindings) {
   }
 }
 
-export function usesAsync(program: ZxProgram, bindings: WebBindings) {
+export function usesAsync(
+  program: ZxProgram | { asyncResult: boolean; strings: string[] },
+  bindings: WebBindings
+) {
   return (
     bindings.operations.has(OP.AWAIT) ||
-    program.functions.some((fn) => fn.result === ASYNC_RESULT) ||
+    ("asyncResult" in program
+      ? program.asyncResult
+      : program.functions.some((fn) => fn.result === ASYNC_RESULT)) ||
     [...bindings.builtins].some((id) => asyncBuiltins.has(id)) ||
     usesFibers(bindings) ||
     usesAwaitables(bindings) ||
