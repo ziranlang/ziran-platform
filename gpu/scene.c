@@ -1901,6 +1901,81 @@ static int plain_round_box(const AppRect *r, float *radius) {
   return 1;
 }
 
+/* Texels X[0] to X[1] and Y[0] to Y[1] of PART, N texels square, over the display
+ * pixels X[2] to X[3] and Y[2] to Y[3] of the box at AT. Equal texels: the middle
+ * one, stretched. */
+static int slice(GpuBuilder *b, GpuImage *part, const float *at, int n, const int x[4],
+                 const int y[4]) {
+  float s = b->scene->capture.scale, uv[4];
+  for (int i = 0; i < 2; i++) {
+    const int *t = i ? y : x;
+    uv[i] = (t[0] == t[1] ? t[0] + .5f : (float)t[0]) / n;
+    uv[i + 2] = (t[0] == t[1] ? t[0] + .5f : (float)t[1]) / n;
+  }
+  const float left = at[0] + x[2] / s, top = at[1] + y[2] / s;
+  return gpu_builder_image(b, part, left, top, at[0] + x[3] / s - left,
+                           at[1] + y[3] / s - top, 0, 0xffffffff, uv[0], uv[1], uv[2],
+                           uv[3]);
+}
+
+/* Between its corners every row of a box's top and bottom border, and every column of
+ * its sides, is the same, unless the border has dots or dashes or an inset shadow
+ * reaches in. Such a box is drawn as nine parts, as a shadow is: its corners come from
+ * the picture of a small box of the same border, whose middle row and column stretch
+ * along the edges, and its fill is one rectangle. The parts are the pixels the whole
+ * picture would have, which cost four bytes a pixel, nearly all of them the fill, and
+ * one picture serves every box of that border. Returns -1 for a box the whole picture
+ * must draw: other borders, corners that meet, or a box not on whole display pixels. */
+static int even_border_box(GpuBuilder *b, const AppRect *r, const float *at, int pw,
+                           int ph) {
+  const CssBorderPaint *paint = &r->css_box;
+  float s = b->scene->capture.scale, reach = 0;
+  if (pw <= 0 || r->outline || r->background_gradient || paint->inset.count) {
+    return -1;
+  }
+  for (int i = 0; i < 8; i++) {
+    reach = fmaxf(reach, paint->radius[i] * s);
+  }
+  for (int i = 0; i < 4; i++) {
+    if (paint->style[i] == CSS_BORDER_DASHED || paint->style[i] == CSS_BORDER_DOTTED ||
+        paint->background.clip[i] != 0) {
+      return -1;
+    }
+    /* The line in whole display pixels, as css_border_scale() makes it. */
+    float line = paint->width[i] > 0 ? floorf(paint->width[i] * s + .001f) : 0;
+    reach = fmaxf(reach, paint->width[i] > 0 ? fmaxf(1, line) : 0);
+  }
+  int c = (int)ceilf(reach), n = 2 * c + 1;
+  if (!c || n > pw || n > ph) {
+    return -1;
+  }
+  AppRect small = *r;
+  small.x = small.y = 0;
+  small.w = small.h = n;
+  small.shadows.count = 0;
+  GpuImage *part = raster(RasterBox, &small, s, NULL, n, n);
+  if (!part) {
+    return fail(b, "CSS box raster failed");
+  }
+  const int xs[4] = {0, c, pw - c, pw}, us[4] = {0, c, c + 1, n};
+  const int ys[4] = {0, c, ph - c, ph}, vs[4] = {0, c, c + 1, n};
+  int ok = 1;
+  b->whole = at;
+  for (int i = 0; ok && i < 9; i++) {
+    int col = i % 3, row = i / 3;
+    if (col == 1 && row == 1) {
+      continue;
+    }
+    const int x[4] = {us[col], col == 1 ? us[1] : us[col + 1], xs[col], xs[col + 1]};
+    const int y[4] = {vs[row], row == 1 ? vs[1] : vs[row + 1], ys[row], ys[row + 1]};
+    ok = slice(b, part, at, n, x, y);
+  }
+  b->whole = NULL;
+  gpu_image_release(part);
+  return ok && gpu_builder_rect(b, at[0] + c / s, at[1] + c / s, (pw - 2 * c) / s,
+                                (ph - 2 * c) / s, 0, 0, r->color, 0);
+}
+
 static int box(GpuBuilder *b, const AppRect *r) {
   float at[4];
   int pw, ph;
@@ -1927,6 +2002,10 @@ static int box(GpuBuilder *b, const AppRect *r) {
     float radius;
     if (plain_round_box(r, &radius)) {
       return gpu_builder_round_fill(b, at[0], at[1], at[2], at[3], radius, r->color);
+    }
+    int shaded = even_border_box(b, r, at, pw, ph);
+    if (shaded >= 0) {
+      return shaded;
     }
     return raster_draw(b, RasterBox, r, at, pw, ph, 0, 0xffffffff);
   }
