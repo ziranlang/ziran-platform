@@ -4018,10 +4018,6 @@ function getProperty(obj, key) {
   // Ordinary data reads and ZX functions need no browser receiver adapter.
   // Read the member once, including when it comes from an accessor or proxy.
   const value = obj[key];
-  // Shared Object methods keep their identity and take the call's receiver.
-  if (typeof value === "function" && value === Object.prototype[key]) {
-    return value;
-  }
   if (
     typeof obj === "object" &&
     ((value !== undefined && typeof value !== "function" && key !== "constructor") ||
@@ -4052,14 +4048,6 @@ function adaptProperty(obj, key, value) {
     (typeof window === "undefined" || obj !== window)
   ) {
     return undefined;
-  }
-  if (
-    obj &&
-    typeof obj === "object" &&
-    value === Object.prototype[key] &&
-    Object.getPrototypeOf(obj) === null
-  ) {
-    return value;
   }
   // Extracted prototype methods must accept the receiver supplied by .call
   // and .apply. Binding these to the prototype loses generic array semantics.
