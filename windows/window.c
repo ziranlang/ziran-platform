@@ -993,6 +993,14 @@ int platform_window_visible(int visible) {
   return 1;
 }
 
+static void fine_timer(int timeout_ms);
+
+/* Fatal exits can bypass platform_close. Releasing twice is harmless because
+ * fine_timer tracks whether timeBeginPeriod succeeded. */
+static void release_fine_timer(void) {
+  fine_timer(-1);
+}
+
 /* Windows ends timed waits on its timer tick, 15.6 ms unless a program asks for
  * finer: a frame due in 7 ms would wait 16. While the UI waits for frames, ask for
  * 1 ms (winmm, loaded on first use); give it back once it waits longer than
@@ -1011,6 +1019,10 @@ static void fine_timer(int timeout_ms) {
     if (winmm) {
       begin = (PeriodFn)(void (*)(void))GetProcAddress(winmm, "timeBeginPeriod");
       end = (PeriodFn)(void (*)(void))GetProcAddress(winmm, "timeEndPeriod");
+      if (!begin || !end || atexit(release_fine_timer) != 0) {
+        begin = end = NULL;
+        FreeLibrary(winmm);
+      }
     }
   }
   if (!begin || !end) {
@@ -1125,7 +1137,7 @@ int platform_poll(int timeout_ms, int *x, int *y, unsigned long *keysym, char *t
 }
 
 void platform_close(void) {
-  fine_timer(-1);
+  release_fine_timer();
   windows_gpu_view_close(win.gpu);
   windows_capture_close();
   if (win.window && IsWindow(win.window)) {
