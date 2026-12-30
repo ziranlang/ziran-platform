@@ -14,7 +14,7 @@
 double web_measure(const char *, double, const char *);
 /* Writes how far a font goes above and below the baseline, and its line height. */
 void web_font_metrics(const char *, float *);
-void web_present_window(const char *, int, const char *);
+void web_present_window(const char *, const char *, const char *);
 void web_open_url(const char *);
 void web_clipboard_write(const char *);
 void web_clipboard_read(void);
@@ -326,7 +326,7 @@ int platform_apply(const App *a) {
   }
   if (title || a->cursor != web.cursor) {
     web.cursor = a->cursor;
-    web_present_window(web.selector, a->cursor, title);
+    web_present_window(web.selector, style_cursor_name(a->cursor), title);
   }
   return 0;
 }

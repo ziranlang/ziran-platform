@@ -305,11 +305,11 @@ addToLibrary({
   web_present_window__deps: ["$UTF8ToString"],
   web_present_window: (selector, cursor, title) => {
     const canvas = document.querySelector(UTF8ToString(selector));
-    if (canvas && cursor >= 0) {
+    if (canvas) {
       // Transparent semantic nodes sit above the canvas and inherit from the body.
+      const name = UTF8ToString(cursor);
       document.body.style.cursor = canvas.style.cursor =
-        ["default", "pointer", "text", "col-resize", "not-allowed", "none"][cursor] ??
-        "default";
+        name === "auto" ? "default" : name;
     }
     if (title) {
       document.title = UTF8ToString(title);

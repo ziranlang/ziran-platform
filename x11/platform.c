@@ -83,7 +83,7 @@ static struct {
   XIM im;
   XIC ic;
   unsigned modifiers;
-  Cursor cursors[6];
+  Cursor cursors[CURSOR_KINDS];
   int cursor;
   char *committed_text;
   int committed_capacity;
@@ -1462,10 +1462,46 @@ typedef struct {
 } WindowState;
 
 static void apply_window(const WindowState *state) {
-  if (state->cursor >= 0 && state->cursor <= CURSOR_NONE &&
+  if (state->cursor >= 0 && state->cursor < CURSOR_KINDS &&
       state->cursor != x11.cursor) {
-    static const unsigned shapes[] = {XC_left_ptr, XC_hand2, XC_xterm,
-                                      XC_sb_h_double_arrow, XC_X_cursor};
+    /* The cursor font's nearest shapes. CURSOR_NONE gets an empty picture below. */
+    static const unsigned shapes[CURSOR_KINDS] = {
+        [CURSOR_AUTO] = XC_left_ptr,
+        [CURSOR_POINTER] = XC_hand2,
+        [CURSOR_TEXT] = XC_xterm,
+        [CURSOR_COL_RESIZE] = XC_sb_h_double_arrow,
+        [CURSOR_NOT_ALLOWED] = XC_X_cursor,
+        [CURSOR_NONE] = XC_left_ptr,
+        [CURSOR_CONTEXT_MENU] = XC_left_ptr,
+        [CURSOR_HELP] = XC_question_arrow,
+        [CURSOR_PROGRESS] = XC_watch,
+        [CURSOR_WAIT] = XC_watch,
+        [CURSOR_CELL] = XC_plus,
+        [CURSOR_CROSSHAIR] = XC_crosshair,
+        [CURSOR_VERTICAL_TEXT] = XC_xterm,
+        [CURSOR_ALIAS] = XC_left_ptr,
+        [CURSOR_COPY] = XC_left_ptr,
+        [CURSOR_MOVE] = XC_fleur,
+        [CURSOR_NO_DROP] = XC_X_cursor,
+        [CURSOR_GRAB] = XC_hand1,
+        [CURSOR_GRABBING] = XC_fleur,
+        [CURSOR_E_RESIZE] = XC_right_side,
+        [CURSOR_N_RESIZE] = XC_top_side,
+        [CURSOR_NE_RESIZE] = XC_top_right_corner,
+        [CURSOR_NW_RESIZE] = XC_top_left_corner,
+        [CURSOR_S_RESIZE] = XC_bottom_side,
+        [CURSOR_SE_RESIZE] = XC_bottom_right_corner,
+        [CURSOR_SW_RESIZE] = XC_bottom_left_corner,
+        [CURSOR_W_RESIZE] = XC_left_side,
+        [CURSOR_EW_RESIZE] = XC_sb_h_double_arrow,
+        [CURSOR_NS_RESIZE] = XC_sb_v_double_arrow,
+        [CURSOR_NESW_RESIZE] = XC_fleur,
+        [CURSOR_NWSE_RESIZE] = XC_fleur,
+        [CURSOR_ROW_RESIZE] = XC_sb_v_double_arrow,
+        [CURSOR_ALL_SCROLL] = XC_fleur,
+        [CURSOR_ZOOM_IN] = XC_left_ptr,
+        [CURSOR_ZOOM_OUT] = XC_left_ptr,
+    };
     if (!x11.cursors[state->cursor]) {
       if (state->cursor == CURSOR_NONE) {
         char empty = 0;
@@ -1543,7 +1579,7 @@ static void release_display(void) {
   if (x11.im) {
     XCloseIM(x11.im);
   }
-  for (int i = 0; i <= CURSOR_NONE; i++) {
+  for (int i = 0; i < CURSOR_KINDS; i++) {
     if (x11.cursors[i]) {
       XFreeCursor(x11.d, x11.cursors[i]);
     }

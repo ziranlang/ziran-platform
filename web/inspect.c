@@ -262,11 +262,9 @@ static void style_fields(const Bundle *b, int tag, const Node *n, const Style *s
   float ds;
   layout_elem_defaults(tag, &dm, &dp, &ds);
   property("display", "%s", n ? display(b, n, st) : "block");
-  static const char *const cursors[] = {"auto",       "pointer",     "text",
-                                        "col-resize", "not-allowed", "none"};
   static const char *const spaces[] = {"normal", "nowrap", "pre", "pre-wrap",
                                        "pre-line"};
-  property("cursor", "%s", st->cursor <= CURSOR_NONE ? cursors[st->cursor] : "auto");
+  property("cursor", "%s", style_cursor_name(st->cursor));
   property("white-space", "%s",
            st->white_space <= WHITE_SPACE_PRE_LINE ? spaces[st->white_space]
                                                    : "normal");
