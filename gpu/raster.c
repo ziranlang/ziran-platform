@@ -7,6 +7,7 @@
 #include "raster.h"
 #include "internal.h"
 #include <float.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,6 +22,30 @@ typedef struct {
   uint32_t *pixels;
   int w, h;
 } Layer;
+
+/* What a quad draws wherever it stands, for finding the quads that a scroll only
+ * moved: see plan_shift(). */
+typedef struct {
+  uint64_t shape;          /* its look, measured down from its top */
+  int clip_at, clip_count; /* its batch's clips in GpuRaster.clips */
+  int flags;               /* FORM_LAYER, FORM_COVER */
+  int64_t top;             /* its top on draw_quad()'s 1/256 pixel grid */
+  float area[4]; /* what it may paint: bounds within the clips, or its group */
+  float band[2]; /* for FORM_COVER, the heights where it looks the same */
+} Form;
+
+enum { FORM_LAYER = 1, FORM_COVER = 2 };
+
+/* Textures whose rows are remembered as alike or not. */
+enum { STEADY = 16 };
+
+/* Pixel rectangles left, top, right and bottom that a shifted frame draws again. */
+enum { SPOTS = 12 };
+
+typedef struct {
+  int rect[SPOTS][4];
+  int count;
+} Spots;
 
 struct GpuRaster {
   uint64_t drawn_id;
@@ -37,6 +62,17 @@ struct GpuRaster {
   int previous_valid, previous_w, previous_h;
   float previous_background[4], previous_span[2], previous_gamma[4];
   int damaged, damage[4];
+  /* The quads of the last scene and of the one being drawn, as plan_shift() sees
+   * them, with the clips of their batches. */
+  Form *forms, *previous_forms;
+  size_t forms_capacity, previous_forms_capacity, forms_count, previous_forms_count;
+  GpuClip *clips, *previous_clips;
+  size_t clips_capacity, previous_clips_capacity;
+  int *pair;
+  size_t pair_capacity;
+  int shift; /* pixels the last draw moved the frame down by, 0 when it did not */
+  uint64_t steady_id[STEADY];
+  int steady_rows[STEADY][2], steady[STEADY], steady_next;
   char error[256];
 };
 
@@ -836,7 +872,667 @@ static int remember(GpuRaster *r, const GpuScene *s, int w, int h) {
   gpu_scene_span(s, r->previous_span);
   memcpy(r->previous_gamma, s->capture.text_gamma, sizeof r->previous_gamma);
   r->previous_valid = 1;
+  /* What plan_shift() knows of this scene's quads is the last scene's next time. */
+  Form *forms = r->previous_forms;
+  size_t capacity = r->previous_forms_capacity;
+  r->previous_forms = r->forms;
+  r->previous_forms_capacity = r->forms_capacity;
+  r->previous_forms_count = r->forms_count;
+  r->forms = forms;
+  r->forms_capacity = capacity;
+  r->forms_count = 0;
+  GpuClip *clips = r->previous_clips;
+  capacity = r->previous_clips_capacity;
+  r->previous_clips = r->clips;
+  r->previous_clips_capacity = r->clips_capacity;
+  r->clips = clips;
+  r->clips_capacity = capacity;
   return 1;
+}
+
+/* ---- Scrolling: move the last frame and draw only what it lacks -------------------
+ *
+ * When a scroll moved most quads straight down or up by whole pixels, the pixels of
+ * the last frame inside the scrollport are moved by as much, and only the uncovered
+ * strip and the quads that did not just move are drawn again. A pixel left alone has
+ * the same quads above it as before, each only moved, in the same order, with the
+ * same clipping: anything else there is drawn again. */
+
+static uint64_t mix(uint64_t h, uint64_t v) {
+  h ^= v + UINT64_C(0x9e3779b97f4a7c15) + (h << 6) + (h >> 2);
+  return h * UINT64_C(0x100000001b3);
+}
+
+static uint64_t bits(float v) {
+  uint32_t u;
+  memcpy(&u, &v, sizeof u);
+  return u;
+}
+
+/* Height V (units) in pixels of SY on the 1/256 pixel grid where draw_quad() snaps
+ * corners, computed as it does. */
+static int64_t grid(float v, float sy) {
+  return (int64_t)roundf(v * sy * 256);
+}
+
+/* Height V from TOP in pixels of SY, on the same grid. A moved quad can come out of
+ * float rounding a step of a channel off a fresh one, at a pixel or two of an edge:
+ * copying keeps that step as it is, so it never grows, and a redraw clears it. */
+static int64_t fine(float v, float top, float sy) {
+  return llround(((double)v - top) * sy * 256);
+}
+
+/* The quad of vertices X without the place it is at down the window: its corners
+ * count from TOP on draw_quad()'s grid, and so does the rest. */
+static uint64_t shape_of(const GpuVertex *x, float top, float sy, uint64_t source,
+                         int kind, int glyph_page) {
+  uint64_t h = mix(mix(UINT64_C(14695981039346656037), source), (uint64_t)kind);
+  int64_t base = grid(top, sy);
+  for (int i = 0; i < 3; i++) {
+    const GpuVertex *v = &x[i];
+    h = mix(h, bits(v->position[0]));
+    h = mix(h, (uint64_t)(grid(v->position[1], sy) - base));
+    h = mix(h, bits(v->local[0]));
+    h = mix(h, (uint64_t)fine(v->local[1], top, sy));
+    if (!glyph_page) {
+      h = mix(mix(h, bits(v->uv[0])), bits(v->uv[1]));
+    }
+    for (int k = 0; k < 4; k++) {
+      h = mix(mix(h, bits(v->color[k])), bits(v->params[k]));
+    }
+    h = mix(mix(mix(h, bits(v->box[0])), bits(v->box[2])), bits(v->box[3]));
+    h = mix(h, (uint64_t)fine(v->box[1], top, sy));
+  }
+  if (!glyph_page) {
+    h = mix(mix(h, bits(x[5].uv[0])), bits(x[5].uv[1]));
+  }
+  return h;
+}
+
+/* Where clip C is in the window's units, or 0 when it is turned or scaled. */
+static int clip_place(const GpuClip *c, float *box) {
+  const float *m = c->inverse;
+  if (m[0] != 1 || m[1] != 0 || m[2] != 0 || m[3] != 1) {
+    return 0;
+  }
+  box[0] = c->box[0] - m[4];
+  box[1] = c->box[1] - m[5];
+  box[2] = box[0] + c->box[2];
+  box[3] = box[1] + c->box[3];
+  return 1;
+}
+
+static int grow(void **items, size_t *capacity, size_t need, size_t size) {
+  if (need <= *capacity) {
+    return 1;
+  }
+  size_t n = need + need / 2 + 16;
+  void *grown = realloc(*items, n * size);
+  if (!grown) {
+    return 0;
+  }
+  *items = grown;
+  *capacity = n;
+  return 1;
+}
+
+/* Whether the six vertices X read one place of their texture: one color all over. */
+static int same_uv(const GpuVertex *x) {
+  for (int k = 1; k < 6; k++) {
+    if (x[k].uv[0] != x[0].uv[0] || x[k].uv[1] != x[0].uv[1]) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+/* Whether the rows of texture T that the six vertices X read are all alike, so that
+ * the quad looks the same at every height. Pictures of plain boxes stretch such
+ * rows; the last few answers are kept by image and rows. */
+static int steady(GpuRaster *r, const GpuTexture *t, const GpuVertex *x) {
+  const unsigned char *px = t->image ? t->image->pixels : t->pixels;
+  uint64_t id = t->image ? t->image->id : 0;
+  if (!px || t->width <= 0 || t->height <= 0) {
+    return 0;
+  }
+  float low = x[0].uv[1], high = low;
+  for (int k = 1; k < 6; k++) {
+    low = fminf(low, x[k].uv[1]);
+    high = fmaxf(high, x[k].uv[1]);
+  }
+  /* The rows sample() blends as it reads each height of the quad. */
+  int first = (int)floorf(low * t->height - .5f),
+      last = (int)floorf(high * t->height - .5f) + 1;
+  first = first < 0 ? 0 : first;
+  last = last >= t->height ? t->height - 1 : last;
+  for (int i = 0; id && i < STEADY; i++) {
+    if (r->steady_id[i] == id && r->steady_rows[i][0] == first &&
+        r->steady_rows[i][1] == last) {
+      return r->steady[i];
+    }
+  }
+  size_t row = (size_t)t->width * gpu_pixel_bytes(t->mask);
+  int same = 1;
+  for (int y = first + 1; same && y <= last; y++) {
+    same = !memcmp(px + (size_t)y * row, px + (size_t)first * row, row);
+  }
+  if (id) {
+    int at = r->steady_next;
+    r->steady_id[at] = id;
+    r->steady_rows[at][0] = first;
+    r->steady_rows[at][1] = last;
+    r->steady[at] = same;
+    r->steady_next = (at + 1) % STEADY;
+  }
+  return same;
+}
+
+/* Fills R->forms and R->clips for scene S. */
+static int measure_forms(GpuRaster *r, const GpuScene *s, float sy) {
+  size_t n = s->vertex_count / 6, clip_total = 0;
+  for (size_t i = 0; i < s->batch_count; i++) {
+    clip_total += (size_t)s->batches[i].clip_count;
+  }
+  if (!grow((void **)&r->forms, &r->forms_capacity, n ? n : 1, sizeof *r->forms) ||
+      !grow((void **)&r->clips, &r->clips_capacity, clip_total ? clip_total : 1,
+            sizeof *r->clips)) {
+    return 0;
+  }
+  int open[GPU_MAX_GROUPS + 1], depth = 0;
+  size_t clips = 0;
+  for (size_t i = 0; i < s->batch_count; i++) {
+    const GpuBatch *b = &s->batches[i];
+    if (b->kind == GPU_GROUP_BEGIN) {
+      if (depth <= GPU_MAX_GROUPS) {
+        open[depth] = (int)i;
+      }
+      depth++;
+      continue;
+    }
+    int ends = b->kind == GPU_GROUP_END;
+    int layered = depth > 0 || b->kind != GPU_DRAW || b->effect;
+    const float *group = depth > 0 && open[0] >= 0 ? s->batches[open[0]].bounds : NULL;
+    if (ends && depth > 0) {
+      depth--;
+    }
+    int clip_at = (int)clips;
+    float cut[4] = {-INFINITY, -INFINITY, INFINITY, INFINITY}, corner = 0;
+    int placed = 1;
+    for (int c = 0; c < b->clip_count; c++) {
+      r->clips[clips++] = b->clips[c];
+      float box[4];
+      if (!clip_place(&b->clips[c], box)) {
+        placed = 0;
+        continue;
+      }
+      corner = fmaxf(corner, b->clips[c].radius);
+      cut[0] = fmaxf(cut[0], box[0]);
+      cut[1] = fmaxf(cut[1], box[1]);
+      cut[2] = fminf(cut[2], box[2]);
+      cut[3] = fminf(cut[3], box[3]);
+    }
+    const GpuTexture *t = b->texture >= 0 ? &s->textures[b->texture] : NULL;
+    uint64_t texture = t ? (t->id ? t->id : t->hash) : 0;
+    int glyph_page = t && t->glyph_page;
+    for (int v = b->first; v + 6 <= b->first + b->count; v += 6) {
+      const GpuQuad *q = &s->quads[v / 6];
+      const GpuVertex *x = &s->vertices[v];
+      Form *f = &r->forms[v / 6];
+      f->clip_at = clip_at;
+      f->clip_count = b->clip_count;
+      f->flags = layered || !placed ? FORM_LAYER : 0;
+      f->top = grid(q->bounds[1], sy);
+      f->shape =
+          shape_of(x, q->bounds[1], sy, q->source || glyph_page ? q->source : texture,
+                   b->kind, glyph_page);
+      if (layered && group) {
+        memcpy(f->area, group, sizeof f->area);
+      } else {
+        f->area[0] = fmaxf(q->bounds[0], cut[0]);
+        f->area[1] = fmaxf(q->bounds[1], cut[1]);
+        f->area[2] = fminf(q->bounds[2], cut[2]);
+        f->area[3] = fminf(q->bounds[3], cut[3]);
+      }
+      /* The same at every height between its edges and its clips' corners: a scroll
+       * under it changes nothing of it there. */
+      int cover = !layered && (!t || same_uv(x) || steady(r, t, x)) &&
+                  x->params[0] == 0 && x->params[1] == 0 && x->params[2] <= 1 &&
+                  x->params[3] == 0 && x[0].position[1] == x[1].position[1] &&
+                  x[0].position[0] == x[2].position[0];
+      for (int k = 1; cover && k < 6; k++) {
+        cover = !memcmp(x[k].color, x[0].color, sizeof x->color);
+      }
+      if (cover) {
+        f->flags |= FORM_COVER;
+        f->band[0] = fmaxf(q->bounds[1], cut[1] + corner);
+        f->band[1] = fminf(q->bounds[3], cut[3] - corner);
+      }
+    }
+  }
+  return 1;
+}
+
+static void spot_add(Spots *list, const int *rect) {
+  if (rect[2] <= rect[0] || rect[3] <= rect[1]) {
+    return;
+  }
+  int next[4] = {rect[0], rect[1], rect[2], rect[3]};
+  /* Spots merge when their joint box wastes little; any two merge once the list is
+   * full. Drawing a pixel twice draws it alike. */
+  for (int again = 1; again;) {
+    again = 0;
+    for (int i = 0; i < list->count; i++) {
+      const int *o = list->rect[i];
+      int joint[4] = {next[0] < o[0] ? next[0] : o[0], next[1] < o[1] ? next[1] : o[1],
+                      next[2] > o[2] ? next[2] : o[2], next[3] > o[3] ? next[3] : o[3]};
+      long both = (long)(o[2] - o[0]) * (o[3] - o[1]) +
+                  (long)(next[2] - next[0]) * (next[3] - next[1]);
+      if ((long)(joint[2] - joint[0]) * (joint[3] - joint[1]) <=
+          both + both / 4 + 512) {
+        memcpy(next, joint, sizeof joint);
+        memcpy(list->rect[i], list->rect[--list->count], sizeof list->rect[0]);
+        again = 1;
+        break;
+      }
+    }
+  }
+  if (list->count == SPOTS) {
+    int best = 0;
+    long least = LONG_MAX;
+    for (int i = 0; i < list->count; i++) {
+      const int *o = list->rect[i];
+      long w =
+          (long)(next[2] > o[2] ? next[2] : o[2]) - (next[0] < o[0] ? next[0] : o[0]);
+      long h =
+          (long)(next[3] > o[3] ? next[3] : o[3]) - (next[1] < o[1] ? next[1] : o[1]);
+      long extra = w * h - (long)(o[2] - o[0]) * (o[3] - o[1]);
+      if (extra < least) {
+        least = extra;
+        best = i;
+      }
+    }
+    int merged[4];
+    const int *o = list->rect[best];
+    merged[0] = next[0] < o[0] ? next[0] : o[0];
+    merged[1] = next[1] < o[1] ? next[1] : o[1];
+    merged[2] = next[2] > o[2] ? next[2] : o[2];
+    merged[3] = next[3] > o[3] ? next[3] : o[3];
+    memcpy(list->rect[best], list->rect[--list->count], sizeof list->rect[0]);
+    spot_add(list, merged);
+    return;
+  }
+  memcpy(list->rect[list->count++], next, sizeof next);
+}
+
+static void spot_within(Spots *list, const int *a, const int *b) {
+  int c[4] = {a[0] > b[0] ? a[0] : b[0], a[1] > b[1] ? a[1] : b[1],
+              a[2] < b[2] ? a[2] : b[2], a[3] < b[3] ? a[3] : b[3]};
+  spot_add(list, c);
+}
+
+/* The parts of A outside B. */
+static void spot_outside(Spots *list, const int *a, const int *b) {
+  if (a[2] <= b[0] || b[2] <= a[0] || a[3] <= b[1] || b[3] <= a[1]) {
+    spot_add(list, a);
+    return;
+  }
+  int top[4] = {a[0], a[1], a[2], b[1]}, bottom[4] = {a[0], b[3], a[2], a[3]};
+  int y0 = a[1] > b[1] ? a[1] : b[1], y1 = a[3] < b[3] ? a[3] : b[3];
+  int left[4] = {a[0], y0, b[0], y1}, right[4] = {b[2], y0, a[2], y1};
+  spot_add(list, top);
+  spot_add(list, bottom);
+  spot_add(list, left);
+  spot_add(list, right);
+}
+
+static long spots_area(const Spots *list) {
+  long area = 0;
+  for (int i = 0; i < list->count; i++) {
+    area += (long)(list->rect[i][2] - list->rect[i][0]) *
+            (list->rect[i][3] - list->rect[i][1]);
+  }
+  return area;
+}
+
+typedef struct {
+  int port[4]; /* the pixels that move, left, top, right and bottom */
+  int dy;      /* how far down, in pixels */
+  Spots spots; /* what to draw again after moving them */
+} Shift;
+
+/* Up to this many quads of one look are paired by their places. */
+enum { SAME_LOOKS = 48, VOTES = 32 };
+
+static int by_shape(const void *a, const void *b) {
+  const Key *x = a, *y = b;
+  if (x->key != y->key) {
+    return x->key < y->key ? -1 : 1;
+  }
+  return x->index < y->index ? -1 : x->index > y->index;
+}
+
+/* Whether the clips of new quad N and old quad O differ only by moving down DY units,
+ * or by staying where they are around all of PORT (units). */
+static int same_clips(const GpuRaster *r, const Form *n, const Form *o, float dy,
+                      const float *port, float *stays) {
+  if (n->clip_count != o->clip_count) {
+    return 0;
+  }
+  for (int i = 0; i < n->clip_count; i++) {
+    const GpuClip *a = &r->clips[n->clip_at + i],
+                  *b = &r->previous_clips[o->clip_at + i];
+    float pa[4], pb[4];
+    if (a->radius != b->radius || a->kind != b->kind || !clip_place(a, pa) ||
+        !clip_place(b, pb) || pa[0] != pb[0] || pa[2] != pb[2] ||
+        pa[3] - pa[1] != pb[3] - pb[1]) {
+      return 0;
+    }
+    if (fabsf(pa[1] - (pb[1] + dy)) < .001f && a->kind < 1.5f) {
+      continue; /* it moved with the quad */
+    }
+    if (pa[1] != pb[1] || a->kind > 1.5f) {
+      return 0;
+    }
+    /* It stays: the moving pixels must be inside it, clear of its corners. */
+    float in = a->radius;
+    if (stays) {
+      stays[0] = fmaxf(stays[0], pa[0] + in);
+      stays[1] = fmaxf(stays[1], pa[1] + in);
+      stays[2] = fminf(stays[2], pa[2] - in);
+      stays[3] = fminf(stays[3], pa[3] - in);
+    }
+    if (port && (pa[0] + in > port[0] || pa[1] + in > port[1] || pa[2] - in < port[2] ||
+                 pa[3] - in < port[3])) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+static void pixels_of(const float *area, float sx, float sy, int w, int h, int *out) {
+  out[0] = (int)fmaxf(0, floorf(area[0] * sx) - 1);
+  out[1] = (int)fmaxf(0, floorf(area[1] * sy) - 1);
+  out[2] = (int)fminf((float)w, ceilf(area[2] * sx) + 1);
+  out[3] = (int)fminf((float)h, ceilf(area[3] * sy) + 1);
+  if (!(area[2] > area[0] && area[3] > area[1])) {
+    out[2] = out[0];
+    out[3] = out[1];
+  }
+}
+
+/* Plans moving the last frame for scene S, whose quads R->forms describes. MATCH
+ * holds each new quad's unchanged old one or SIZE_MAX (changes()). Returns 0 when
+ * no scroll moved enough of the frame to be worth it, or AREA (units) is smaller. */
+static int plan_shift(GpuRaster *r, const GpuScene *s, const size_t *match, float sx,
+                      float sy, int w, int h, const float *area, Shift *plan) {
+  size_t n = s->vertex_count / 6, m = r->previous_count;
+  if (!n || !m || !r->previous_forms || r->previous_forms_count != m) {
+    return 0;
+  }
+  if (!grow((void **)&r->pair, &r->pair_capacity, n + m, sizeof *r->pair) ||
+      !grow((void **)&r->keys, &r->keys_capacity, n + m, sizeof *r->keys)) {
+    return 0;
+  }
+  /* PAIR: the old quad a new one moved from; SOURCE: the new quad an old one moved
+   * to, -1 for none or -2 for an old quad that changes() found unchanged. */
+  int *pair = r->pair, *source = r->pair + n;
+  char *kept = NULL, *same = NULL;
+  for (size_t i = 0; i < n; i++) {
+    pair[i] = -1;
+  }
+  for (size_t j = 0; j < m; j++) {
+    source[j] = -1;
+  }
+  for (size_t i = 0; i < n; i++) {
+    if (match[i] != SIZE_MAX) {
+      source[match[i]] = -2; /* unchanged */
+    }
+  }
+  /* Quads that changed, grouped by their look. */
+  Key *now = r->keys, *before = r->keys + n;
+  size_t nn = 0, mm = 0;
+  for (size_t i = 0; i < n; i++) {
+    if (match[i] == SIZE_MAX && s->quads[i].key && !(r->forms[i].flags & FORM_LAYER)) {
+      now[nn++] = (Key){r->forms[i].shape, i};
+    }
+  }
+  for (size_t j = 0; j < m; j++) {
+    if (source[j] == -1 && r->previous[j].key &&
+        !(r->previous_forms[j].flags & FORM_LAYER)) {
+      before[mm++] = (Key){r->previous_forms[j].shape, j};
+    }
+  }
+  qsort(now, nn, sizeof *now, by_shape);
+  qsort(before, mm, sizeof *before, by_shape);
+  /* Each pair of a look votes, by its size, for the distance it moved. */
+  int64_t vote_dy[VOTES];
+  double vote_weight[VOTES];
+  int votes = 0;
+  for (size_t i = 0, j = 0; i < nn && j < mm;) {
+    if (now[i].key != before[j].key) {
+      now[i].key < before[j].key ? i++ : j++;
+      continue;
+    }
+    size_t i1 = i, j1 = j;
+    while (i1 < nn && now[i1].key == now[i].key) {
+      i1++;
+    }
+    while (j1 < mm && before[j1].key == before[j].key) {
+      j1++;
+    }
+    for (size_t a = i; a < i1 && a < i + SAME_LOOKS; a++) {
+      const Form *fa = &r->forms[now[a].index];
+      const float *qa = s->quads[now[a].index].bounds;
+      double size = (double)(qa[2] - qa[0]) * (qa[3] - qa[1]);
+      for (size_t b = j; b < j1 && b < j + SAME_LOOKS; b++) {
+        const Form *fb = &r->previous_forms[before[b].index];
+        int64_t dy = (int64_t)fa->top - fb->top;
+        if (!dy || dy % 256) {
+          continue;
+        }
+        int k = 0;
+        while (k < votes && vote_dy[k] != dy) {
+          k++;
+        }
+        if (k == votes) {
+          if (votes == VOTES) {
+            continue;
+          }
+          vote_dy[votes] = dy;
+          vote_weight[votes++] = 0;
+        }
+        vote_weight[k] += size;
+      }
+    }
+    i = i1;
+    j = j1;
+  }
+  int best = -1;
+  for (int k = 0; k < votes; k++) {
+    if (best < 0 || vote_weight[k] > vote_weight[best]) {
+      best = k;
+    }
+  }
+  if (best < 0) {
+    return 0;
+  }
+  int dy = (int)(vote_dy[best] / 256);
+  float units = dy / sy;
+  /* Pair each changed quad with an old one of its look that is DY above it, and
+   * find the box their clips keep still: the scrollport. */
+  float port[4] = {0, 0, (float)w / sx, (float)h / sy};
+  int ports = 0;
+  float found[4][4];
+  double found_weight[4] = {0};
+  for (size_t i = 0, j = 0; i < nn && j < mm;) {
+    if (now[i].key != before[j].key) {
+      now[i].key < before[j].key ? i++ : j++;
+      continue;
+    }
+    size_t i1 = i, j1 = j;
+    while (i1 < nn && now[i1].key == now[i].key) {
+      i1++;
+    }
+    while (j1 < mm && before[j1].key == before[j].key) {
+      j1++;
+    }
+    for (size_t a = i; a < i1; a++) {
+      size_t ni = now[a].index;
+      const Form *fa = &r->forms[ni];
+      for (size_t b = j; b < j1 && b < j + SAME_LOOKS; b++) {
+        size_t oj = before[b].index;
+        const Form *fb = &r->previous_forms[oj];
+        float stays[4] = {-INFINITY, -INFINITY, INFINITY, INFINITY};
+        if (source[oj] != -1 || (int64_t)fa->top - fb->top != (int64_t)dy * 256 ||
+            !same_clips(r, fa, fb, units, NULL, stays)) {
+          continue;
+        }
+        pair[ni] = (int)oj;
+        source[oj] = (int)ni;
+        const float *q = s->quads[ni].bounds;
+        double size = (double)(q[2] - q[0]) * (q[3] - q[1]);
+        int k = 0;
+        while (k < ports && memcmp(found[k], stays, sizeof stays)) {
+          k++;
+        }
+        if (k == ports && ports < 4) {
+          memcpy(found[ports++], stays, sizeof stays);
+        }
+        if (k < 4) {
+          found_weight[k] += size;
+        }
+        break;
+      }
+    }
+    i = i1;
+    j = j1;
+  }
+  int chosen = -1;
+  for (int k = 0; k < ports; k++) {
+    if (chosen < 0 || found_weight[k] > found_weight[chosen]) {
+      chosen = k;
+    }
+  }
+  if (chosen < 0) {
+    return 0;
+  }
+  port[0] = fmaxf(port[0], found[chosen][0]);
+  port[1] = fmaxf(port[1], found[chosen][1]);
+  port[2] = fminf(port[2], found[chosen][2]);
+  port[3] = fminf(port[3], found[chosen][3]);
+  /* Whole pixels inside the port; the ring around them is drawn again. */
+  int *R = plan->port, outer[4];
+  R[0] = (int)ceilf(port[0] * sx - .001f);
+  R[1] = (int)ceilf(port[1] * sy - .001f);
+  R[2] = (int)floorf(port[2] * sx + .001f);
+  R[3] = (int)floorf(port[3] * sy + .001f);
+  R[0] = R[0] < 0 ? 0 : R[0];
+  R[1] = R[1] < 0 ? 0 : R[1];
+  R[2] = R[2] > w ? w : R[2];
+  R[3] = R[3] > h ? h : R[3];
+  if (R[2] - R[0] < 16 || R[3] - R[1] <= 2 * abs(dy)) {
+    return 0;
+  }
+  float inner[4] = {R[0] / sx, R[1] / sy, R[2] / sx, R[3] / sy};
+  plan->dy = dy;
+  plan->spots.count = 0;
+  Spots *spots = &plan->spots;
+  pixels_of(port, sx, sy, w, h, outer);
+  spot_outside(spots, outer, R);
+  /* The strip that the moved pixels leave. */
+  int strip[4] = {R[0], dy > 0 ? R[1] : R[3] + dy, R[2], dy > 0 ? R[1] + dy : R[3]};
+  spot_add(spots, strip);
+  int dest[4] = {R[0], dy > 0 ? R[1] + dy : R[1], R[2], dy > 0 ? R[3] : R[3] + dy};
+  /* Pairs keep their pixels where their clips stay around the whole port, and in
+   * the order they had. Quads that stay and look the same at every height of the port
+   * keep theirs too. */
+  kept = calloc(n ? n : 1, 1);
+  same = calloc(m, 1);
+  if (!kept || !same) {
+    free(kept);
+    free(same);
+    return 0;
+  }
+  for (size_t i = 0; i < n; i++) {
+    if (match[i] != SIZE_MAX) {
+      same[match[i]] = 1;
+    }
+  }
+  int latest = -1;
+  for (size_t i = 0; i < n; i++) {
+    const Form *f = &r->forms[i];
+    int old = pair[i];
+    int keep = 0;
+    if (old >= 0) {
+      keep = same_clips(r, f, &r->previous_forms[old], units, inner, NULL);
+    } else if (match[i] != SIZE_MAX && (f->flags & FORM_COVER) &&
+               f->band[0] <= inner[1] && f->band[1] >= inner[3]) {
+      old = (int)match[i];
+      keep = 1;
+    }
+    if (keep && old < latest) {
+      keep = 0;
+    }
+    if (keep) {
+      latest = old;
+      kept[i] = 1;
+      if (pair[i] < 0) {
+        source[old] = (int)i;
+      }
+    } else if (pair[i] >= 0) {
+      source[pair[i]] = -1; /* its old pixels are no longer accounted for */
+    }
+  }
+  for (size_t i = 0; i < n; i++) {
+    if (!s->quads[i].key) {
+      continue;
+    }
+    int at[4];
+    pixels_of(r->forms[i].area, sx, sy, w, h, at);
+    if (!kept[i]) {
+      spot_within(spots, at, dest);
+    }
+    if (match[i] == SIZE_MAX) {
+      spot_outside(spots, at, R); /* drawn outside the port as before */
+    }
+  }
+  for (size_t j = 0; j < m; j++) {
+    if (!r->previous[j].key) {
+      continue;
+    }
+    int at[4];
+    pixels_of(r->previous_forms[j].area, sx, sy, w, h, at);
+    if (source[j] < 0 || !kept[source[j]]) {
+      int moved[4] = {at[0], at[1] + dy, at[2], at[3] + dy};
+      spot_within(spots, moved, dest);
+    }
+    if (!same[j]) {
+      spot_outside(spots, at, R); /* gone from outside the port as before */
+    }
+  }
+  free(kept);
+  free(same);
+  /* Worth it only when much less is drawn than changes() would draw. */
+  int plain[4];
+  pixels_of(area, sx, sy, w, h, plain);
+  long plain_area = (long)(plain[2] - plain[0]) * (plain[3] - plain[1]);
+  return spots_area(spots) * 10 < plain_area * 7;
+}
+
+/* Moves the rows of PORT down by DY pixels. */
+static void shift_frame(uint32_t *px, int stride, const int *port, int dy) {
+  size_t bytes = (size_t)(port[2] - port[0]) * sizeof *px;
+  if (dy > 0) {
+    for (int y = port[3] - 1; y >= port[1] + dy; y--) {
+      memmove(px + (size_t)y * stride + port[0],
+              px + (size_t)(y - dy) * stride + port[0], bytes);
+    }
+  } else {
+    for (int y = port[1]; y < port[3] + dy; y++) {
+      memmove(px + (size_t)y * stride + port[0],
+              px + (size_t)(y - dy) * stride + port[0], bytes);
+    }
+  }
 }
 
 /* AREA in layout units to pixels, one more on each side: left, top, right, bottom. */
@@ -929,6 +1625,10 @@ int gpu_raster_damage(const GpuRaster *r, int rect[4]) {
   return 1;
 }
 
+int gpu_raster_shift(const GpuRaster *r) {
+  return r ? r->shift : 0;
+}
+
 const char *gpu_raster_error(const GpuRaster *r) {
   return r ? r->error : "renderer is NULL";
 }
@@ -949,6 +1649,11 @@ void gpu_raster_destroy(GpuRaster *r) {
   free(r->previous);
   free(r->keys);
   free(r->match);
+  free(r->forms);
+  free(r->previous_forms);
+  free(r->clips);
+  free(r->previous_clips);
+  free(r->pair);
   free(r);
 }
 
@@ -963,61 +1668,12 @@ static Layer *layer(GpuRaster *r, int depth, int w, int h) {
   return l->pixels ? l : NULL;
 }
 
-int gpu_raster_draw(GpuRaster *r, const GpuScene *s, int force) {
-  if (!r || !s) {
-    return -1;
-  }
-  if (r->drawn_id && r->drawn_id == s->id && !force) {
-    return 0;
-  }
-  r->error[0] = 0;
-  r->drawn_id = 0;
-  const GpuCapture *capture = &s->capture;
-  int sized = capture->output_width > 0 && capture->output_height > 0;
-  int w = r->output_w ? r->output_w : sized ? capture->output_width : s->width;
-  int h = r->output_h ? r->output_h : sized ? capture->output_height : s->height;
-  if (w <= 0 || h <= 0 || (size_t)w > SIZE_MAX / 4 / (size_t)h) {
-    return fail(r, "invalid CPU frame size");
-  }
-  if (r->frame_w != w || r->frame_h != h) {
-    free(r->frame);
-    r->frame = malloc((size_t)w * h * sizeof *r->frame);
-    r->frame_w = r->frame ? w : 0;
-    r->frame_h = r->frame ? h : 0;
-    r->previous_valid = 0;
-    if (!r->frame) {
-      return fail(r, "CPU frame allocation failed");
-    }
-  }
-  float span[2];
-  gpu_scene_span(s, span);
-  float sx = w / span[0], sy = h / span[1];
-  float changed[4], repair[4];
-  /* A stretched box shows its contents elsewhere than they were drawn. */
-  int partial = !force && !s->stretched && changes(r, s, w, h, changed);
-  if (!partial) {
-    changed[0] = changed[1] = 0;
-    changed[2] = span[0];
-    changed[3] = span[1];
-  }
-  memcpy(repair, changed, sizeof repair);
-  r->damaged = partial;
-  physical(changed, sx, sy, w, h, r->damage);
-  if (partial && !(repair[2] > repair[0] && repair[3] > repair[1])) {
-    if (!remember(r, s, w, h)) {
-      return fail(r, "CPU damage state allocation failed");
-    }
-    r->drawn_id = s->id;
-    return 0;
-  }
-  int scissor[4] = {0, 0, w, h};
-  if (partial) {
-    physical(repair, sx, sy, w, h, scissor);
-    repair[0] = scissor[0] / sx;
-    repair[1] = scissor[1] / sy;
-    repair[2] = scissor[2] / sx;
-    repair[3] = scissor[3] / sy;
-  }
+/* Draws scene S again inside SCISSOR (pixels: left, top, right, bottom), all of the
+ * frame unless PARTIAL. */
+static int paint(GpuRaster *r, const GpuScene *s, int w, int h, float sx, float sy,
+                 const int *scissor, int partial) {
+  float repair[4] = {scissor[0] / sx, scissor[1] / sy, scissor[2] / sx,
+                     scissor[3] / sy};
   const float *bg = s->background;
   fill(r->frame, w, scissor, pack(bg[0], bg[1], bg[2], bg[3]));
   Pass p = {.w = w, .h = h, .sx = sx, .sy = sy, .gamma = s->capture.text_gamma};
@@ -1117,6 +1773,85 @@ int gpu_raster_draw(GpuRaster *r, const GpuScene *s, int force) {
   }
   if (depth) {
     return fail(r, "CPU group unclosed");
+  }
+  return 0;
+}
+
+int gpu_raster_draw(GpuRaster *r, const GpuScene *s, int force) {
+  if (!r || !s) {
+    return -1;
+  }
+  if (r->drawn_id && r->drawn_id == s->id && !force) {
+    return 0;
+  }
+  r->error[0] = 0;
+  r->drawn_id = 0;
+  const GpuCapture *capture = &s->capture;
+  int sized = capture->output_width > 0 && capture->output_height > 0;
+  int w = r->output_w ? r->output_w : sized ? capture->output_width : s->width;
+  int h = r->output_h ? r->output_h : sized ? capture->output_height : s->height;
+  if (w <= 0 || h <= 0 || (size_t)w > SIZE_MAX / 4 / (size_t)h) {
+    return fail(r, "invalid CPU frame size");
+  }
+  if (r->frame_w != w || r->frame_h != h) {
+    free(r->frame);
+    r->frame = malloc((size_t)w * h * sizeof *r->frame);
+    r->frame_w = r->frame ? w : 0;
+    r->frame_h = r->frame ? h : 0;
+    r->previous_valid = 0;
+    if (!r->frame) {
+      return fail(r, "CPU frame allocation failed");
+    }
+  }
+  float span[2];
+  gpu_scene_span(s, span);
+  float sx = w / span[0], sy = h / span[1];
+  int forms = measure_forms(r, s, sy);
+  r->forms_count = forms ? s->vertex_count / 6 : 0;
+  float changed[4], repair[4];
+  /* A stretched box shows its contents elsewhere than they were drawn. */
+  int partial = !force && !s->stretched && changes(r, s, w, h, changed);
+  if (!partial) {
+    changed[0] = changed[1] = 0;
+    changed[2] = span[0];
+    changed[3] = span[1];
+  }
+  memcpy(repair, changed, sizeof repair);
+  r->damaged = partial;
+  physical(changed, sx, sy, w, h, r->damage);
+  if (partial && !(repair[2] > repair[0] && repair[3] > repair[1])) {
+    if (!remember(r, s, w, h)) {
+      return fail(r, "CPU damage state allocation failed");
+    }
+    r->drawn_id = s->id;
+    return 0;
+  }
+  int scissor[4] = {0, 0, w, h};
+  r->shift = 0;
+  Shift plan;
+  if (partial && forms && plan_shift(r, s, r->match, sx, sy, w, h, changed, &plan)) {
+    shift_frame(r->frame, w, plan.port, plan.dy);
+    int *box = r->damage;
+    memcpy(box, plan.port, sizeof plan.port);
+    for (int i = 0; i < plan.spots.count; i++) {
+      const int *spot = plan.spots.rect[i];
+      if (paint(r, s, w, h, sx, sy, spot, 1) < 0) {
+        r->previous_valid = 0;
+        return -1;
+      }
+      box[0] = spot[0] < box[0] ? spot[0] : box[0];
+      box[1] = spot[1] < box[1] ? spot[1] : box[1];
+      box[2] = spot[2] > box[2] ? spot[2] : box[2];
+      box[3] = spot[3] > box[3] ? spot[3] : box[3];
+    }
+    r->shift = plan.dy;
+  } else {
+    if (partial) {
+      physical(repair, sx, sy, w, h, scissor);
+    }
+    if (paint(r, s, w, h, sx, sy, scissor, partial) < 0) {
+      return -1;
+    }
   }
   if (!remember(r, s, w, h)) {
     return fail(r, "CPU damage state allocation failed");
