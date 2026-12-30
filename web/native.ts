@@ -1,4 +1,4 @@
-import { explained, ProgramEnd } from "./explained.ts";
+import { explained, ProgramEnd, toldError } from "./explained.ts";
 import { rgbaCanvas } from "./images.ts";
 import { collation, localeData } from "./locale.ts";
 import type { PageHost } from "./page-host.ts";
@@ -618,7 +618,7 @@ export async function prepareNatives(
         wasm._zx_web_error_message(error)
       ].map((id) => current.read(id) as string | undefined)
     );
-    const failure = Error(message ?? text);
+    const failure = message === undefined ? toldError(text!) : Error(message);
     const end = message && `: ${message}`;
     if (message !== undefined && text!.endsWith(end!)) {
       failure.name = text!.slice(0, text!.length - end!.length);

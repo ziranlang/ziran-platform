@@ -38,6 +38,7 @@ import {
 import { compile } from "./compile.ts";
 import { ModuleNamespaces } from "./modules.ts";
 import { CompatibilityModuleUnavailable } from "./execution.ts";
+import { toldError } from "./explained.ts";
 import { browserBuiltin } from "./operations.ts";
 import { Methods } from "./methods.ts";
 import { Parents } from "./parents.ts";
@@ -2624,7 +2625,7 @@ export class Runtime extends PageHost<ZxProgram> {
         try {
           const text = describe(error);
           if (typeof text === "string") {
-            const shown = Error(text);
+            const shown = toldError(text);
             const way = this.way;
             if (way && Object.is(way.error, thrown)) {
               shown.stack = this.traced(text, way.frames, way.more);

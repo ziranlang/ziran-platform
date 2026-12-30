@@ -22,3 +22,13 @@ export function explained(error: unknown): Error {
   }
   return error instanceof Error ? error : Error(String(error));
 }
+
+/** The error that a program tells in TEXT, such as "ValueError: odd". */
+export function toldError(text: string): Error {
+  const [, kind, message] = /^([A-Za-z_][\w.]*): ([^]*)$/.exec(text) ?? [];
+  const error = Error(message ?? text);
+  if (kind) {
+    error.name = kind;
+  }
+  return error;
+}
