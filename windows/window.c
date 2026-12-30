@@ -2,6 +2,7 @@
 #include "../dpi.h"
 #include "../../runtime/threading.h"
 #include "../../ui/text_layout.h"
+#include "cursors.h"
 #include "fonts.h"
 #include "gpu_capture.h"
 #include "gpu_view.h"
@@ -597,10 +598,7 @@ static LRESULT CALLBACK window_procedure(HWND window, unsigned message, WPARAM w
     return 0;
   case WM_SETCURSOR:
     if (LOWORD(lparam) == HTCLIENT) {
-      static const void *const shapes[CURSOR_KINDS] = {IDC_ARROW,  IDC_HAND, IDC_IBEAM,
-                                                       IDC_SIZEWE, IDC_NO,   NULL};
-      SetCursor(shapes[win.cursor] ? LoadCursorW(NULL, (LPCWSTR)shapes[win.cursor])
-                                   : NULL);
+      SetCursor(windows_cursor(win.cursor, win.dpi));
       return 1;
     }
     break;
