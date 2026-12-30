@@ -1359,6 +1359,13 @@ static int fonts_changed(const App *a) {
   return 0;
 }
 
+static void window_title(Display *display, Window window, const char *title) {
+  XStoreName(display, window, title);
+  XChangeProperty(display, window, XInternAtom(display, "_NET_WM_NAME", False),
+                  XInternAtom(display, "UTF8_STRING", False), 8, PropModeReplace,
+                  (const unsigned char *)title, strlen(title));
+}
+
 static void set_title(const char *title) {
   if (x11.title && !strcmp(x11.title, title)) {
     return;
@@ -1368,7 +1375,7 @@ static void set_title(const char *title) {
   if (!x11.title) {
     die_x11("out of memory");
   }
-  XStoreName(x11.d, x11.win, title);
+  window_title(x11.d, x11.win, title);
 }
 
 int platform_text_width(int font, float size, int weight, int italic, float spacing,
@@ -2019,7 +2026,7 @@ static void picture_window(void *payload) {
     XSelectInput(d, win,
                  ExposureMask | ButtonPressMask | ButtonReleaseMask |
                      PointerMotionMask | LeaveWindowMask | KeyPressMask);
-    XStoreName(d, win, x11.title);
+    window_title(d, win, x11.title);
     XSetWMProtocols(d, win, &x11.wm_delete, 1);
     Atom type = XInternAtom(d, "_NET_WM_WINDOW_TYPE_UTILITY", False);
     XChangeProperty(d, win, XInternAtom(d, "_NET_WM_WINDOW_TYPE", False), XA_ATOM, 32,
