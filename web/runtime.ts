@@ -3991,17 +3991,27 @@ for (const name of Object.getOwnPropertyNames(Date.prototype)) {
 const scriptNames = Object.create(null);
 
 function declareNames(...bindings: any[]) {
+  // Validate the complete declaration before publishing any live bindings.
+  // Repeated var declarations are allowed, lexical names must be unique.
+  const pending = Object.create(null);
+  const variables = new Set<string>();
   for (let i = 0; i < bindings.length; i += 3) {
-    if (Object.hasOwn(scriptNames, bindings[i])) {
-      throw new SyntaxError(`Identifier '${bindings[i]}' has already been declared`);
+    const key = bindings[i];
+    const get = bindings[i + 1];
+    if (
+      Object.hasOwn(scriptNames, key) ||
+      Object.hasOwn(pending, key) ||
+      (get !== undefined && variables.has(key))
+    ) {
+      throw new SyntaxError(`Identifier '${key}' has already been declared`);
+    }
+    if (get === undefined) {
+      variables.add(key);
+    } else {
+      pending[key] = { __proto__: null, get, set: bindings[i + 2] };
     }
   }
-  for (let i = 0; i < bindings.length; i += 3) {
-    const [key, get, set] = bindings.slice(i, i + 3);
-    if (get !== undefined) {
-      Object.defineProperty(scriptNames, key, { get, set });
-    }
-  }
+  Object.defineProperties(scriptNames, pending);
 }
 
 function getProperty(obj, key) {
