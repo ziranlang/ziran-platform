@@ -1954,10 +1954,11 @@ static int even_border_box(GpuBuilder *b, const AppRect *r, const float *at, int
     float line = paint->width[i] > 0 ? floorf(paint->width[i] * s + .001f) : 0;
     reach = fmaxf(reach, paint->width[i] > 0 ? fmaxf(1, line) : 0);
   }
-  int c = (int)ceilf(reach), n = 2 * c + 1;
-  if (!c || n > pw || n > ph) {
+  /* Bound the radius before converting it or doubling the corner size. */
+  if (ph <= 0 || reach <= 0 || 2.0 * ceilf(reach) >= (pw < ph ? pw : ph)) {
     return -1;
   }
+  int c = (int)ceilf(reach), n = 2 * c + 1;
   AppRect small = *r;
   small.x = small.y = 0;
   small.w = small.h = n;
