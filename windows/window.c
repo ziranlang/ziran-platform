@@ -1176,6 +1176,7 @@ int platform_poll(int timeout_ms, int *x, int *y, unsigned long *keysym, char *t
 }
 
 void platform_close(void) {
+  platform_live_resize = NULL;
   release_fine_timer();
   windows_gpu_view_close(win.gpu);
   windows_capture_close();

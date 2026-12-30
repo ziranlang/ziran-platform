@@ -452,8 +452,10 @@ int windows_gpu_view_draw(WindowsGpuView *view, const App *app, int exposed,
                      (bg & 255) * alpha / 255);
   int queued = stored ? queue_draw(view) : -1;
   pthread_mutex_unlock(&view->lock);
-  if (exposed > 1 && queued == 0) {
-    zx_executor_call(view->executor, drawn, NULL);
+  if (exposed > 1 && queued == 0 && zx_executor_call(view->executor, drawn, NULL)) {
+    view->damage.valid = 0;
+    copy_error(error, capacity, "Cannot wait for the resized frame");
+    return -1;
   }
   if (!stored) {
     gpu_scene_destroy(next);
