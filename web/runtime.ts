@@ -380,7 +380,7 @@ export class Runtime extends PageHost<ZxProgram> {
   private readonly methods = new Methods();
   private stringPrototype = Object.defineProperties(
     Object.setPrototypeOf(new String(""), this.objectPrototype),
-    stringDescriptors
+    this.methods.textDescriptors(stringDescriptors)
   );
   private functionPrototype = Object.defineProperties(
     Object.setPrototypeOf(() => undefined, this.objectPrototype),
@@ -1555,12 +1555,6 @@ export class Runtime extends PageHost<ZxProgram> {
           return Function.prototype.bind.call(args[0], args[1], ...args[2]);
         case VALUE_BUILTIN.METHOD_DEFINE:
           this.methods.define(args);
-          for (const [name, value] of this.methods.patterns()) {
-            if (this.stringPrototype[name] === stringDescriptors[name].value) {
-              keepFacts(value, { name });
-              Object.defineProperty(this.stringPrototype, name, { value });
-            }
-          }
           return;
         case VALUE_BUILTIN.METHODS:
           return this.normalizeResult(
