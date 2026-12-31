@@ -21,6 +21,9 @@ const uint32_t *gpu_raster_pixels(const GpuRaster *, int *width, int *height);
 /* The pixels the last draw changed, as left, top, width and height; 0 when it drew
  * the whole frame. */
 int gpu_raster_damage(const GpuRaster *, int rect[4]);
+/* How many pixels down the last draw moved the last frame's scrolled part before it
+ * drew only what that left out (negative: up); 0 when it moved nothing. */
+int gpu_raster_shift(const GpuRaster *);
 /* Frees the layers of opacity groups until a scene needs them again. */
 void gpu_raster_trim(GpuRaster *);
 /* Frees the frame, the layers and what the next draw compares with, for a window
