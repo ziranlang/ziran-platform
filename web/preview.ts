@@ -1,6 +1,6 @@
 import { decodeWeb, hasMountedService, type ZxProgram } from "../../zx/format.ts";
 import type { Runtime } from "./runtime.ts";
-import { CompatibilityModuleUnavailable } from "./execution.ts";
+import { CompatibilityModuleUnavailable, usesPage, webBindings } from "./execution.ts";
 import type { SceneView } from "./ui.ts";
 
 type Update = { kind: "zx"; image: Uint8Array };
@@ -23,6 +23,9 @@ async function previewImage(bytes: Uint8Array) {
     program.view >= 0,
     hasMountedService(program),
     program.strings.includes("threeCanvas"),
+    program.view < 0 &&
+      program.strings.includes("onPinch") &&
+      usesPage(webBindings(program)),
     [...natives].sort(),
     [...services].sort()
   ]);
