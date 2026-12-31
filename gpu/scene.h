@@ -127,6 +127,7 @@ int gpu_builder_moving(const GpuBuilder *);
 const AppSlide *gpu_builder_slide(const GpuBuilder *);
 /* How much the views around the next command enlarge it. */
 float gpu_builder_scale(const GpuBuilder *);
+int gpu_builder_view(const GpuBuilder *);
 /* Moves a point onto whole device pixels. Returns 0 and leaves it alone where the
  * transform does more than shift, since no pixel grid applies there. */
 int gpu_builder_align(const GpuBuilder *, float *x, float *y);

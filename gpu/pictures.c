@@ -22,6 +22,7 @@ typedef struct Picture {
   int paged, failed;
   int finest;       /* a sharper one failed */
   int used;         /* a scene has had it */
+  int view, shared; /* different windows have independent GPU contexts */
   int late;         /* its place was in sight before it */
   double shown;     /* when a scene first had it after that, or 0 */
   int follows;      /* a drag can still bring this thumbnail into view */
@@ -1313,7 +1314,19 @@ int gpu_picture_capture(GpuBuilder *b, const AppImage *image) {
   AppImage shown = on_display(image, gpu_builder_scale(b));
   const Place place = place_of(b, image);
   const float near = fminf(place.now, place.soon);
-  Picture *p = load(&shown, mask, &place);
+  int view = gpu_builder_view(b);
+  Picture *p = find(image->resource, mask);
+  /* A renewable upload releases its CPU buffer on the render thread. Never
+   * borrow that buffer from another view. Decode once into a shared image
+   * only when a second view actually requests this resource. */
+  if (p && p->used && !p->shared && p->view != view) {
+    p->shared = 1;
+    drop_pixels(p);
+    if (!rgba(&shown) && !fragment_image(&shown)) {
+      at_once(&shown, mask, NULL);
+    }
+  }
+  p = load(&shown, mask, &place);
   if (!resident(p) && near <= 0 && !store.ahead) {
     Job *job = job_for(image->resource, mask);
     if (job) {
@@ -1337,6 +1350,10 @@ int gpu_picture_capture(GpuBuilder *b, const AppImage *image) {
   }
   if (!resident(p) || (place.now > 0 && !gpu_builder_moving(b))) {
     return 1;
+  }
+  p->view = view;
+  if (p->shared && p->pixels->renewable) {
+    p->pixels->renewable = 0;
   }
   return draw_picture(b, p, image);
 }

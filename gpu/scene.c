@@ -1148,6 +1148,10 @@ const AppSlide *gpu_builder_slide(const GpuBuilder *b) {
   return b->slide;
 }
 
+int gpu_builder_view(const GpuBuilder *b) {
+  return b->scene->capture.picture;
+}
+
 float gpu_builder_scale(const GpuBuilder *b) {
   const float *m = b->state.matrix;
   return fmaxf(hypotf(m[0], m[1]), hypotf(m[2], m[3]));
@@ -3275,9 +3279,10 @@ GpuScene *gpu_scene_capture(const App *a, const GpuCapture *capture, char *error
   pages_lock();
   glyph_pages.frame++;
   pages_unlock();
-  int picture = capture && capture->picture;
-  s->width = picture ? a->picture.box.w : a->w;
-  s->height = picture ? a->picture.box.h : a->h;
+  int picture = capture ? capture->picture : 0;
+  const AppPicture *layer = picture > 1 ? &a->panels[picture - 2].layer : &a->picture;
+  s->width = picture ? layer->box.w : a->w;
+  s->height = picture ? layer->box.h : a->h;
   s->time = a->ahead ? a->ahead->time : 0;
   rgb(a->bg, s->background);
   if (capture) {
@@ -3324,16 +3329,51 @@ GpuScene *gpu_scene_capture(const App *a, const GpuCapture *capture, char *error
   Slide open = {0};
   unsigned fading = 0; /* The fades of the scene that began. */
   if (picture) {
-    b.state.matrix[4] = -a->picture.box.x;
-    b.state.matrix[5] = -a->picture.box.y;
+    b.state.matrix[4] = -layer->box.x;
+    b.state.matrix[5] = -layer->box.y;
   }
-  int first = picture ? a->picture.from : 0;
-  int limit = picture ? a->picture.to : a->npaint + 1;
+  /* Detached layers are complete paint groups. Skip their entire ranges in
+   * the owner so it never retains their text, images or GPU commands. */
+  int next_panel = a->npaint;
+  if (!picture) {
+    for (int j = 0; j < APP_PANELS; j++) {
+      if (a->panels[j].serial && a->panels[j].layer.from < next_panel) {
+        next_panel = a->panels[j].layer.from;
+      }
+    }
+  }
+  int first = picture ? layer->from : 0;
+  int limit = picture ? layer->to + 1 : a->npaint + 1;
+  int editor = !picture ? a->editor.x < a->w
+                        : app_clip_contains(layer->box, a->editor.x, a->editor.y);
   for (int i = first; i < limit && !b.failed; i++) {
-    if (!picture && a->editor.visible && i == a->editor.paint_after &&
+    if (editor && a->editor.visible && i == a->editor.paint_after &&
         (!s->capture.editor || !s->capture.editor(s->capture.user, &b, &a->editor))) {
       fail(&b, "editor provider failed or unavailable");
       break;
+    }
+    if (picture && i == layer->to) {
+      break;
+    }
+    if (!picture && i == next_panel && i < a->npaint) {
+      next_panel = a->npaint;
+      int end = i;
+      for (int j = 0; j < APP_PANELS; j++) {
+        const AppPanel *panel = &a->panels[j];
+        if (!panel->serial) {
+          continue;
+        }
+        if (panel->layer.from == i && panel->layer.to > end) {
+          end = panel->layer.to;
+        }
+        if (panel->layer.from > i && panel->layer.from < next_panel) {
+          next_panel = panel->layer.from;
+        }
+      }
+      if (end > i) {
+        i = end - 1;
+        continue;
+      }
     }
     int stretches = a->stretch.amount && a->stretch.from < a->stretch.to;
     int ending = open.slide && open.slide->to == i;
@@ -3359,7 +3399,7 @@ GpuScene *gpu_scene_capture(const App *a, const GpuCapture *capture, char *error
     if (i == a->npaint) {
       break;
     }
-    if (!picture && i >= a->picture.from && i < a->picture.to) {
+    if (!picture && i >= layer->from && i < layer->to) {
       continue;
     }
     const AppPaint *p = &a->paint[i];

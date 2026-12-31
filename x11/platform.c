@@ -2003,6 +2003,8 @@ typedef struct {
   char display[256];
 } PictureRequest;
 
+#include "panels.h"
+
 static void picture_window(void *payload) {
   PictureRequest *request = payload;
   Display *d = x11.d;
@@ -2108,7 +2110,9 @@ static void draw_picture(const App *a) {
 
 void platform_redraw(const App *a) {
   /* Under a stream of events platform_poll never gets to wait for decoded images. */
-  if (x11_gpu_images_collect()) {
+  int images = x11_gpu_images_collect();
+  draw_panels(a, images);
+  if (images) {
     x11_gpu_view_invalidate(app.gpu);
     x11_gpu_view_invalidate(app.picture);
   }
@@ -2322,6 +2326,44 @@ static void window_focus(const XFocusChangeEvent *event, int focused) {
 static void read_event(XEvent *e) {
   if (XFilterEvent(e, None)) {
     return;
+  }
+  if (e->xany.window != x11.win) {
+    for (int i = 0; i < APP_PANELS; i++) {
+      if (!panel_hosts[i].window || panel_hosts[i].window != e->xany.window) {
+        continue;
+      }
+      unsigned serial = panel_hosts[i].serial;
+      if (e->type == ConfigureNotify) {
+        emit(PlatformPanelResize, dpi_units(e->xconfigure.width, x11.dpi),
+             dpi_units(e->xconfigure.height, x11.dpi), serial, NULL);
+        return;
+      }
+      if (e->type == ClientMessage && (Atom)e->xclient.data.l[0] == x11.wm_delete) {
+        emit(PlatformPanelClose, 0, 0, serial, NULL);
+        return;
+      }
+      if (e->type == Expose) {
+        if (!e->xexpose.count) {
+          emit(PlatformPictureExpose, i + 1, 0, serial, NULL);
+        }
+        return;
+      }
+      int dx = dpi_pixels(panel_hosts[i].x, x11.dpi);
+      int dy = dpi_pixels(panel_hosts[i].y, x11.dpi);
+      if (e->type == MotionNotify) {
+        modifiers(e->xmotion.state);
+        emit_at(PlatformMove, e->xmotion.x + dx, e->xmotion.y + dy);
+        return;
+      }
+      if (e->type == ButtonPress || e->type == ButtonRelease) {
+        e->xbutton.x += dx;
+        e->xbutton.y += dy;
+      } else if (e->type == EnterNotify) {
+        e->xcrossing.x += dx;
+        e->xcrossing.y += dy;
+      }
+      break;
+    }
   }
   if (x11.picture && e->xany.window == x11.picture) {
     if (e->type == Expose && !e->xexpose.count) {
@@ -2591,7 +2633,12 @@ int platform_poll(int timeout_ms, int *x, int *y, unsigned long *keysym, char *t
         continue;
       }
       if (record.mask == PlatformPictureExpose) {
-        if (app.picture) {
+        if (record.x) {
+          PanelView *v = &panel_views[record.x - 1];
+          if (v->view && v->serial == record.keysym) {
+            x11_gpu_view_present(v->view);
+          }
+        } else if (app.picture) {
           x11_gpu_view_present(app.picture);
         }
         continue;
@@ -2606,6 +2653,9 @@ int platform_poll(int timeout_ms, int *x, int *y, unsigned long *keysym, char *t
       }
       app.modifiers = record.modifiers;
       app.event_time = record.time;
+      if ((record.mask & (PlatformPanelClose | PlatformPanelResize)) && keysym) {
+        *keysym = record.keysym;
+      }
       if (record.mask & PlatformKey) {
         free(app.input);
         app.input = record.text;
@@ -2695,6 +2745,7 @@ void platform_close(void) {
   pthread_mutex_lock(&pump.lock);
   pump.gpu = NULL;
   pthread_mutex_unlock(&pump.lock);
+  draw_panels(NULL, 0);
   close_picture();
   x11_gpu_view_close(app.gpu);
   x11_gpu_capture_close();
