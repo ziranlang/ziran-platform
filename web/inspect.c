@@ -340,13 +340,17 @@ static void style_fields(const Bundle *b, int tag, const Node *n, const Style *s
   property("object-fit", "%s", st->object_fit < 5 ? fits[st->object_fit] : "fill");
   static const char *const aligns[] = {"start", "center", "right", "left", "end"};
   property("text-align", "%s", aligns[st->text_align]);
-  property("text-decoration-line", "%s",
-           (st->decoration & DECORATION_UNDERLINE) &&
-                   (st->decoration & DECORATION_LINE_THROUGH)
-               ? "underline line-through"
-           : st->decoration & DECORATION_UNDERLINE    ? "underline"
-           : st->decoration & DECORATION_LINE_THROUGH ? "line-through"
-                                                      : "none");
+  char lines[32] = "";
+  if (st->decoration & DECORATION_UNDERLINE) {
+    strcat(lines, " underline");
+  }
+  if (st->decoration & DECORATION_OVERLINE) {
+    strcat(lines, " overline");
+  }
+  if (st->decoration & DECORATION_LINE_THROUGH) {
+    strcat(lines, " line-through");
+  }
+  property("text-decoration-line", "%s", *lines ? lines + 1 : "none");
   if (st->flags & STYLE_LETTER_SPACING) {
     length("letter-spacing", st->letter_spacing);
   } else {
