@@ -42,6 +42,7 @@ static void panel_host(void *payload) {
                  ExposureMask | ButtonPressMask | ButtonReleaseMask |
                      PointerMotionMask | LeaveWindowMask | EnterWindowMask |
                      KeyPressMask | StructureNotifyMask | FocusChangeMask);
+    XDefineCursor(d, win, x11.cursors[x11.cursor]);
     XSetWMProtocols(d, win, &x11.wm_delete, 1);
     long pid = getpid();
     XChangeProperty(d, win, XInternAtom(d, "_NET_WM_PID", False), XA_CARDINAL, 32,

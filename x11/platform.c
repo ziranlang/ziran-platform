@@ -1468,6 +1468,8 @@ typedef struct {
   int resize;
 } WindowState;
 
+static void show_cursor(void);
+
 static void apply_window(const WindowState *state) {
   if (state->cursor >= 0 && state->cursor < CURSOR_KINDS &&
       state->cursor != x11.cursor) {
@@ -1521,8 +1523,8 @@ static void apply_window(const WindowState *state) {
         x11.cursors[state->cursor] = XCreateFontCursor(x11.d, shapes[state->cursor]);
       }
     }
-    XDefineCursor(x11.d, x11.win, x11.cursors[state->cursor]);
     x11.cursor = state->cursor;
+    show_cursor();
   }
   if (state->title) {
     set_title(state->title);
@@ -2005,6 +2007,20 @@ typedef struct {
 
 #include "panels.h"
 
+/* X11 keeps a cursor per window, and one without its own shows the desktop's arrow. */
+static void show_cursor(void) {
+  Cursor cursor = x11.cursors[x11.cursor];
+  XDefineCursor(x11.d, x11.win, cursor);
+  if (x11.picture) {
+    XDefineCursor(x11.d, x11.picture, cursor);
+  }
+  for (int i = 0; i < APP_PANELS; i++) {
+    if (panel_hosts[i].window) {
+      XDefineCursor(x11.d, panel_hosts[i].window, cursor);
+    }
+  }
+}
+
 static void picture_window(void *payload) {
   PictureRequest *request = payload;
   Display *d = x11.d;
@@ -2028,6 +2044,7 @@ static void picture_window(void *payload) {
     XSelectInput(d, win,
                  ExposureMask | ButtonPressMask | ButtonReleaseMask |
                      PointerMotionMask | LeaveWindowMask | KeyPressMask);
+    XDefineCursor(d, win, x11.cursors[x11.cursor]);
     window_title(d, win, x11.title);
     XSetWMProtocols(d, win, &x11.wm_delete, 1);
     Atom type = XInternAtom(d, "_NET_WM_WINDOW_TYPE_UTILITY", False);
