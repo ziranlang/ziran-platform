@@ -336,8 +336,8 @@ static void style_fields(const Bundle *b, int tag, const Node *n, const Style *s
   property("pointer-events", "%s", st->pointer_events == 1 ? "none" : "auto");
   property("overflow-x", "%s", overflow(st->overflow_x));
   property("overflow-y", "%s", overflow(st->overflow_y));
-  static const char *const fits[] = {"fill", "contain", "cover"};
-  property("object-fit", "%s", st->object_fit < 3 ? fits[st->object_fit] : "fill");
+  static const char *const fits[] = {"fill", "contain", "cover", "none", "scale-down"};
+  property("object-fit", "%s", st->object_fit < 5 ? fits[st->object_fit] : "fill");
   static const char *const aligns[] = {"start", "center", "right", "left", "end"};
   property("text-align", "%s", aligns[st->text_align]);
   property("text-decoration-line", "%s",
