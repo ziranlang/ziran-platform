@@ -34,6 +34,26 @@ function givenKeys(value: object) {
   );
 }
 
+// A delegate owns the rest of the search. Never ask for its parent or
+// inspect its keys before its trap has handled the operation.
+export function walkParents(
+  value: object,
+  delegates: WeakSet<object>,
+  visit?: (item: object) => boolean | undefined,
+  parents?: Parents
+): boolean {
+  let at: object | null = value;
+  while (at !== null && !delegates.has(at)) {
+    const answer = visit?.(at);
+    if (answer !== undefined) {
+      return answer;
+    }
+    const parent = Object.getPrototypeOf(at) as object | null;
+    at = parents?.resolve(at, parent) ?? parent;
+  }
+  return false;
+}
+
 export class Parents {
   private readonly kinds: Map<number, ZxParent>;
   private readonly realm: Realm;
@@ -115,11 +135,7 @@ export class Parents {
 
   // Makes the parents of a value that the program follows to compare objects.
   follow(value: unknown) {
-    let at = Object(value) as object | null;
-    while (at !== null && !this.realm.delegates.has(at)) {
-      const parent = Object.getPrototypeOf(at) as object | null;
-      at = this.resolve(at, parent) ?? parent;
-    }
+    walkParents(Object(value), this.realm.delegates, undefined, this);
   }
 
   private make(kind: number): object {
