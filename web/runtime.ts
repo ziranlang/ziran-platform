@@ -732,6 +732,16 @@ export class Runtime extends PageHost<ZxProgram> {
     });
     this.depth = 0;
   }
+  // Host objects and image operations share parent validation and lazy resolution.
+  setParent(args: any[]) {
+    strictOperands(args, 2, false);
+    if (args[1] !== null && Object(args[1]) !== args[1]) {
+      throw Error("a parent must be an object or null");
+    }
+    this.parents?.follow(args[1]);
+    return Number(Reflect.setPrototypeOf(args[0], args[1]));
+  }
+
   // Host intrinsics, including functions returned by built-in methods, share
   // the same prototype identities as values created directly by guest code.
   private prototypeOf(value: unknown, realm: "host" | "guest" = "guest") {
@@ -898,8 +908,13 @@ export class Runtime extends PageHost<ZxProgram> {
     ) {
       const { key, parent } = dates;
       const time = Date.prototype.getTime.call(value);
-      Object.setPrototypeOf(value, parent);
-      setObjectState([value, key, "Date", time], this);
+      attachState(value, parent, {
+        key,
+        name: "Date",
+        value: time,
+        runtime: this,
+        made: false
+      });
     }
     return value;
   }
@@ -1051,12 +1066,7 @@ export class Runtime extends PageHost<ZxProgram> {
           strictOperands(args, 1, false);
           return Reflect.ownKeys(args[0]);
         case VALUE_BUILTIN.PARENT_SET:
-          strictOperands(args, 2, false);
-          if (args[1] !== null && Object(args[1]) !== args[1]) {
-            throw Error("a parent must be an object or null");
-          }
-          this.parents?.follow(args[1]);
-          return Number(Reflect.setPrototypeOf(args[0], args[1]));
+          return this.setParent(args);
         case VALUE_BUILTIN.EXTENSIONS_PREVENT:
           strictOperands(args, 1, false);
           return Number(reflectIntegrity.preventExtensions(args[0]));
@@ -1075,11 +1085,13 @@ export class Runtime extends PageHost<ZxProgram> {
           return delegatingObject(args);
         case VALUE_BUILTIN.EXOTIC_STATE:
           return delegateStates.get(Object(args[0]));
-        case VALUE_BUILTIN.STATE_SET:
+        case VALUE_BUILTIN.STATE_SET: {
+          const result = setObjectState(args, this);
           if (args[2] === "Date" && args.length === 5) {
             this.dates ??= this.datesOf(args[1], args[4] as object);
           }
-          return setObjectState(args, this);
+          return result;
+        }
         case VALUE_BUILTIN.STATE_GET: {
           const state = objectStates.get(Object(args[0]));
           return state && state.key === args[1] ? state.value : undefined;
@@ -3595,17 +3607,26 @@ const delegateRevokers = new WeakMap<object, () => void>();
 
 // STATE_SET and STATE_GET: a module's own state in an object or function. The key
 // is compared by identity; `Object.prototype.toString` reports the name.
-type StateRuntime = { builtin(id: number): (...args: any[]) => unknown };
-const objectStates = new WeakMap<
-  object,
-  {
-    key: unknown;
-    name: string;
-    value: unknown;
-    runtime: StateRuntime;
-    made: boolean; // Whether the object was made together with its state.
+type StateRuntime = Pick<Runtime, "builtin" | "setParent">;
+
+interface ObjectState {
+  key: unknown;
+  name: string;
+  value: unknown;
+  runtime: StateRuntime;
+  made: boolean;
+}
+
+const objectStates = new WeakMap<object, ObjectState>();
+
+// Newly allocated, imported and cloned host objects must acquire the module's
+// parent before its state becomes visible. A refused change leaves no state.
+function attachState(target: object, parent: unknown, state: ObjectState) {
+  if (!state.runtime.setParent([target, parent])) {
+    throw new TypeError("Cannot attach the module's parent to a host object");
   }
->();
+  objectStates.set(target, state);
+}
 
 // The key of the state that marks a sloppy function.
 const sloppyFunctions = {};
@@ -3626,32 +3647,42 @@ function setObjectState(args: unknown[], runtime: StateRuntime) {
   const [target, key, name, value, parent] = args;
   const plain = (item: unknown) =>
     typeof item === "object" && item !== null && !Array.isArray(item);
-  if (args.length === 5 && target === undefined && Object(parent) === parent) {
-    // The browser's own interfaces, such as IndexedDB, take only a Date of the browser.
-    const made =
-      name === "Date"
-        ? Object.setPrototypeOf(new Date(NaN), parent as object)
-        : Object.create(parent as object);
-    setObjectState([made, key, name, value], runtime);
-    objectStates.get(made)!.made = true;
-    return made;
-  }
+  const create = args.length === 5 && target === undefined && Object(parent) === parent;
   if (
-    args.length !== 4 ||
-    (!plain(target) && typeof target !== "function") ||
+    (!create &&
+      (args.length !== 4 || (!plain(target) && typeof target !== "function"))) ||
     !plain(key) ||
     typeof name !== "string"
   ) {
     throw Error("a hidden state requires an ordinary object, a key object and a name");
   }
+  if (create) {
+    const state = { key, name, value, runtime, made: true };
+    if (name === "Date") {
+      // IndexedDB and structured clone require a real browser Date.
+      const date = new Date(NaN);
+      Date.prototype.setTime.call(date, value as number);
+      attachState(date, parent, state);
+      return date;
+    }
+    const record = Object.create(parent as object);
+    objectStates.set(record, state);
+    return record;
+  }
   const state = objectStates.get(target as object);
   if (state && state.key !== key) {
     throw TypeError("the object already has a state of another module");
   }
-  objectStates.set(target as object, { key, name, value, runtime, made: false });
   if (name === "Date" && isHostDate(target)) {
     Date.prototype.setTime.call(target, value as number);
   }
+  objectStates.set(target as object, {
+    key,
+    name,
+    value,
+    runtime,
+    made: state?.made ?? false
+  });
   return undefined;
 }
 
@@ -3696,8 +3727,7 @@ function cloneWithState(value: unknown, options?: StructuredSerializeOptions) {
   found.forEach((source, i) => {
     const state = objectStates.get(source);
     const parent = state.runtime.builtin(103)(source);
-    state.runtime.builtin(VALUE_BUILTIN.PARENT_SET)(copies[i], parent);
-    objectStates.set(copies[i], { ...state });
+    attachState(copies[i], parent, { ...state });
   });
   return copy;
 }
