@@ -553,10 +553,12 @@ static LRESULT CALLBACK window_procedure(HWND window, unsigned message, WPARAM w
   }
   case WM_MOUSEMOVE:
     track_mouse();
+    windows_gpu_view_hover(win.gpu, 1);
     modifiers();
     emit_at(PlatformMove, lparam);
     return 0;
   case WM_MOUSELEAVE:
+    windows_gpu_view_hover(win.gpu, 0);
     modifiers();
     emit(PlatformLeave, 0, 0, 0, NULL);
     return 0;
