@@ -4575,14 +4575,16 @@ function method(value, name, args) {
   ) {
     return Reflect.apply(value[name], value, args);
   }
+  // document.all compares loosely equal to null but still has callable methods.
+  const hasReceiver = value !== null && value !== undefined;
   if (name === "toString" && !args.length) {
-    if (value != null && typeof value.toString === "function") {
+    if (hasReceiver && typeof value.toString === "function") {
       return Reflect.apply(value.toString, value, []);
     }
     return primitiveText(value);
   }
   if (stringMethods.has(name)) {
-    const member = value != null ? (value as any)[name] : undefined;
+    const member = hasReceiver ? (value as any)[name] : undefined;
     if (typeof value === "string" || typeof member !== "function") {
       // Generic string methods coerce their receiver with ToString; objects
       // with their own member fall through to ordinary dispatch.
@@ -4598,7 +4600,7 @@ function method(value, name, args) {
       return Reflect.apply(stringDescriptors[name].value, value, args);
     }
   }
-  if (value != null) {
+  if (hasReceiver) {
     const member = viewMember(value[name]);
     if (typeof member === "function") {
       return Reflect.apply(member, value, args);
