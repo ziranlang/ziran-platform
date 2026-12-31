@@ -849,13 +849,19 @@ export function mountScene(
       canvas.remove();
     }
   }
-  const [width, height, density] = size();
-  applyMedia();
-  check(
-    withString(`#${canvas.id}`, (pointer) =>
-      wasm._zx_web_ui_open(pointer, width, height, density)
-    )
-  );
+  try {
+    const [width, height, density] = size();
+    applyMedia();
+    check(
+      withString(`#${canvas.id}`, (pointer) =>
+        wasm._zx_web_ui_open(pointer, width, height, density)
+      )
+    );
+  } catch (error) {
+    // Nobody holds this view yet. Its listeners would keep the failed app alive.
+    dispose();
+    throw error;
+  }
   observer.observe(canvas);
   watchDensity();
   wake();
