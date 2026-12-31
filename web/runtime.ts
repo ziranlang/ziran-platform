@@ -2567,6 +2567,9 @@ export class Runtime extends PageHost<ZxProgram> {
           }
         }
       });
+      if (Object.hasOwn(fn, "prototype")) {
+        Object.defineProperty(fn.prototype, "constructor", { value: fn });
+      }
     }
     if (async) {
       // The tag and constructor are inherited and may be redefined there.
