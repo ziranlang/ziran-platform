@@ -12,6 +12,20 @@
 
 #include "data.h"
 
+#if defined(__ANDROID__) && ZIRAN_ANDROID_FRAME_TIMING
+#include <android/log.h>
+#include <inttypes.h>
+#include <time.h>
+
+static uint64_t commit_time_ns(void) {
+  struct timespec t;
+  if (clock_gettime(CLOCK_MONOTONIC, &t)) {
+    return 0;
+  }
+  return (uint64_t)t.tv_sec * UINT64_C(1000000000) + (uint64_t)t.tv_nsec;
+}
+#endif
+
 /* A busy disk can hold a commit, and its lock, for many seconds. */
 enum { BUSY_TIMEOUT_MS = 30000 };
 
@@ -291,7 +305,18 @@ int data_put(DataStore *d, const char *instance, const DataValue *values,
     }
     sqlite3_reset(q);
   }
-  if (sqlite3_exec(d->db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
+#if defined(__ANDROID__) && ZIRAN_ANDROID_FRAME_TIMING
+  uint64_t start = commit_time_ns();
+#endif
+  int status = sqlite3_exec(d->db, "COMMIT", NULL, NULL, NULL);
+#if defined(__ANDROID__) && ZIRAN_ANDROID_FRAME_TIMING
+  uint64_t end = commit_time_ns();
+  if (start && end >= start) {
+    __android_log_print(ANDROID_LOG_INFO, "ZX_UI_WORK",
+                        "ZX_UI_WORK\tdata-commit\t%" PRIu64 "\t%" PRIu64, start, end);
+  }
+#endif
+  if (status != SQLITE_OK) {
     failure(d);
     sqlite3_exec(d->db, "ROLLBACK", NULL, NULL, NULL);
     return 0;
