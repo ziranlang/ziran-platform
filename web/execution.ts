@@ -22,7 +22,8 @@ const documentBuiltin = 56;
 // querySelector, getElementById, DOMParser and Document.parseHTMLUnsafe can
 // appear without an explicit html.document import.
 const parserBuiltins = [87, 88];
-const pageBuiltins = [54, 55, ...parserBuiltins];
+// URL imports use the document module loader, including JSON data URLs.
+const pageBuiltins = [54, 55, ...parserBuiltins, 192];
 const timers = ["setTimeout", "setInterval", "requestAnimationFrame", "queueMicrotask"];
 
 interface WebBindings extends ZxBindings {

@@ -511,6 +511,38 @@ export class Runtime extends PageHost<ZxProgram> {
   // A script-owned UI has no declarative mount. Register imports immediately
   // so layout effects see the styles of their own module on first render.
   attachDocument() {
+    // Some hosts omit the window dictionary member. Observe it exactly once,
+    // including inherited getters, and enforce the Fetch null-only constraint.
+    if (typeof Request !== "undefined") {
+      this.realmConstructors.set(
+        Request,
+        new Proxy(Request, {
+          construct(target, args, newTarget) {
+            const init = args[1];
+            if (Object(init) !== init) {
+              return Reflect.construct(target, args, newTarget);
+            }
+            let checked = false;
+            const checkWindow = () => {
+              if (!checked) {
+                checked = true;
+                const value = init.window;
+                if (value !== undefined && value !== null) {
+                  throw new TypeError("RequestInit.window must be null");
+                }
+                return value;
+              }
+            };
+            args[1] = new Proxy(Object.create(null), {
+              get: (_, key) => (key === "window" ? checkWindow() : init[key])
+            });
+            const request = Reflect.construct(target, args, newTarget);
+            checkWindow();
+            return request;
+          }
+        })
+      );
+    }
     const sheets: HTMLStyleElement[] = [];
     this.documentLookup = (query, byId) =>
       byId ? document.getElementById(query) : document.querySelector(query);

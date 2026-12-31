@@ -2,7 +2,7 @@ import type { Runtime } from "./runtime.ts";
 
 // ZX modules are compiled JavaScript. Evaluate every enumerable attribute
 // getter in order before the host decides whether it supports the request.
-export function importAttributes(options: any) {
+export function importAttributes(options: any, allowJSON = false) {
   if (options === undefined) {
     return;
   }
@@ -25,6 +25,14 @@ export function importAttributes(options: any) {
   }
   if (!valid) {
     throw new TypeError("Import attribute values must be strings");
+  }
+  if (
+    allowJSON &&
+    entries.length === 1 &&
+    entries[0][0] === "type" &&
+    entries[0][1] === "json"
+  ) {
+    return "json";
   }
   if (entries.length) {
     throw new TypeError(`Unsupported JavaScript import attribute: ${entries[0][0]}`);
@@ -83,7 +91,13 @@ export class ModuleNamespaces {
   // Website images have their own URL resolver and evaluation records.
   async load(referrer: number | string, specifier: unknown, options: unknown) {
     const path = `${specifier}`;
-    importAttributes(options);
+    if (importAttributes(options, true) === "json") {
+      if (!/^data:application\/json[,;]/i.test(path)) {
+        throw new TypeError("Expected a JSON module");
+      }
+      // The host module map preserves namespace identity across repeated loads.
+      return import(path, { with: { type: "json" } });
+    }
     const { strings, modules } = this.runtime.program;
     const base =
       typeof referrer === "string" ? referrer : strings[modules[referrer].id];
