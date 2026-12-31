@@ -78,6 +78,16 @@ static void frame_pacing(void) {
   CHECK(windows_frame_ms(144, 1) == 1000.0 / 144);
   CHECK(windows_frame_ms(540, 1) == 1000.0 / 540);
   CHECK(!windows_frame_ms(0, 1) && !windows_frame_ms(1, 1) && !windows_frame_ms(60, 0));
+  WindowsRefresh r = {0};
+  CHECK(!windows_refresh_sample(&r, 100, 100));
+  CHECK(!windows_refresh_sample(&r, 200, 100));
+  CHECK(windows_refresh_sample(&r, 200, 100) == -1 && r.matches == 1);
+  CHECK(windows_refresh_sample(&r, 401, 100) == 1);
+  CHECK(windows_refresh_sample(&r, 401, 100) == -1 && r.matches == 2);
+  CHECK(!windows_refresh_sample(&r, 405, 100));
+  CHECK(!windows_refresh_sample(&r, 454, 100));
+  CHECK(!windows_refresh_sample(&r, 390, 100) && !r.last);
+  CHECK(!windows_refresh_sample(&r, 400, 0) && !r.last);
   CHECK(windows_fine_wait(1, 0) && windows_fine_wait(50, 1));
   CHECK(!windows_fine_wait(0, 0) && windows_fine_wait(0, 1));
   CHECK(!windows_fine_wait(51, 1) && !windows_fine_wait(-1, 1));
