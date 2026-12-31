@@ -1119,11 +1119,20 @@ static ZxValue name_globals(ZxRuntime *r, ZxValue fn, const ZxValue *args,
   return zx_void();
 }
 
+static ZxValue page_alert(ZxRuntime *r, ZxValue fn, const ZxValue *args, size_t count) {
+  (void)fn;
+  ZxValue message = count ? zx_text(r, args[0]) : zx_utf8(r, "");
+  return call_host(8, 0, &message, 1);
+}
+
 static ZxValue host_document(ZxRuntime *r, ZxValue window) {
   /* Page globals and the timer builtins use the same defaultView, even in
    * an image that needs the C executor and has no browser DOM. */
   zx_set(r, window, zx_utf8(r, "window"), window);
   zx_set(r, window, zx_utf8(r, "self"), window);
+  if (host_page()) {
+    zx_set(r, window, zx_utf8(r, "alert"), zx_native_closure(r, page_alert, NULL, 0));
+  }
   hide_member(r, window, zx_utf8(r, "globalThis"), window, 0);
   hide_member(r, window, zx_utf8(r, "NaN"), zx_number(NAN), 1);
   hide_member(r, window, zx_utf8(r, "Infinity"), zx_number(INFINITY), 1);

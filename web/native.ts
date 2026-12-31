@@ -441,6 +441,8 @@ export async function prepareNatives(
             args[1] as string,
             args[2] as string | number
           );
+        } else if (kind === 8) {
+          window.alert(args[0] as string);
         } else {
           throw Error(`unknown native host operation: ${kind}`);
         }
