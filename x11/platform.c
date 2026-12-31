@@ -2311,7 +2311,15 @@ static void read_key(XEvent *e) {
   if (drag.active && symbol == XK_Escape) {
     end_drag(1);
   }
-  emit(PlatformKey, 0, 0, symbol, x11.committed_text);
+  /* A shared renderer can have several independently focused X windows. */
+  unsigned serial = 0;
+  for (int i = 0; i < APP_PANELS; i++) {
+    if (panel_hosts[i].window == e->xkey.window) {
+      serial = panel_hosts[i].serial;
+      break;
+    }
+  }
+  emit(PlatformKey, (int)serial, -1, symbol, x11.committed_text);
 }
 
 /* A global shortcut grabs the keyboard without taking the focus. */
