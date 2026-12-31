@@ -305,10 +305,13 @@ int x11_gpu_text(GpuBuilder *builder, X11TextFont *font, const AppText *text,
     }
   }
   if (text->decoration) {
-    const unsigned kinds[] = {DECORATION_UNDERLINE, DECORATION_LINE_THROUGH};
-    const int y[] = {text->y + font->ascent + font->descent / 2 + 1,
-                     text->y + font->ascent - font->ascent / 3};
-    for (int i = 0; i < 2; ++i) {
+    const unsigned kinds[] = {DECORATION_UNDERLINE, DECORATION_LINE_THROUGH,
+                              DECORATION_OVERLINE};
+    const int y[] = {text->underline_offset_set
+                         ? text->y + font->ascent + text->underline_offset
+                         : text->y + font->ascent + font->descent / 2 + 1,
+                     text->y + font->ascent - font->ascent / 3, text->y};
+    for (int i = 0; i < 3; ++i) {
       if (!(text->decoration & kinds[i])) {
         continue;
       }
