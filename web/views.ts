@@ -1,3 +1,5 @@
+import { walkParents } from "./parents.ts";
+
 // Round directly from binary64. Passing through binary32 changes which side
 // of a binary16 midpoint some Numbers lie on.
 function halfBits(value: number) {
@@ -166,7 +168,9 @@ const byteLength = Object.getOwnPropertyDescriptor(
 ).get;
 export const immutableBufferMethods = {
   transferToImmutable(this: ArrayBuffer, ...args: [number?]) {
-    if (immutableBuffers?.has(this)) throw new TypeError("immutable ArrayBuffer");
+    if (immutableBuffers?.has(this)) {
+      throw new TypeError("immutable ArrayBuffer");
+    }
     const buffer = Reflect.apply(
       ArrayBuffer.prototype.transferToFixedLength,
       this,
@@ -193,19 +197,13 @@ export function immutableIndex(
   ) {
     return false;
   }
-  // An intervening data property or accessor handles the request itself. A
-  // proxy's own trap must be the first observable operation on that object.
-  for (
-    let item = target;
-    item && !proxies.has(item);
-    item = Object.getPrototypeOf(item)
-  ) {
+  // An intervening own property handles the write, even for a numeric key.
+  return walkParents(target, proxies, (item) => {
     if (ArrayBuffer.isView(item) && Reflect.apply(typedName, item, []) !== undefined) {
       return immutableBuffers.has(Reflect.apply(typedBuffer, item, []));
     }
-    if (Object.hasOwn(item, key)) return false;
-  }
-  return false;
+    return Object.hasOwn(item, key) ? false : undefined;
+  });
 }
 
 function lengthOf(view: unknown): number {

@@ -35,6 +35,10 @@ typedef struct {
   /* Factors of the text kinds' gamma correction; zeros leave coverage as it is. */
   float text_gamma[4];
   int picture; /* Capture only the detached layer. */
+  /* Draw each glyph mask from its own image instead of packing a capture's masks into
+   * a glyph page. A GPU then binds many textures, but a CPU renderer reads a mask
+   * where it is, so a page would only copy them. */
+  int own_masks;
 } GpuCapture;
 
 GpuScene *gpu_scene_capture(const App *, const GpuCapture *, char *, size_t);

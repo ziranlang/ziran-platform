@@ -526,15 +526,8 @@ export function eventPromise(value: unknown) {
 // wait for one custom element definition. Keep one awaitable in this realm.
 export function hostPromises(ZxPromise: PromiseClass) {
   const known = new WeakMap<object, ZxPromise>();
-  return (value: unknown) => {
-    // Looking further up the chain could run the traps of a program's proxy.
-    if (
-      typeof value !== "object" ||
-      value === null ||
-      Object.getPrototypeOf(value) !== Promise.prototype
-    ) {
-      return value;
-    }
+  // The caller selects host promises. The intrinsic below checks their brand.
+  return (value: object) => {
     const prior = known.get(value);
     if (prior) {
       return prior;

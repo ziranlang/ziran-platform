@@ -380,7 +380,7 @@ export class Runtime extends PageHost<ZxProgram> {
   private readonly methods = new Methods();
   private stringPrototype = Object.defineProperties(
     Object.setPrototypeOf(new String(""), this.objectPrototype),
-    stringDescriptors
+    this.methods.textDescriptors(stringDescriptors)
   );
   private functionPrototype = Object.defineProperties(
     Object.setPrototypeOf(() => undefined, this.objectPrototype),
@@ -403,10 +403,11 @@ export class Runtime extends PageHost<ZxProgram> {
   private promiseCatch: Function;
   private atomicsNamespace: object;
   private arrayConstructor: Function;
-  private errorPrototype = Object.create(this.objectPrototype, {
-    ...Object.getOwnPropertyDescriptors(Error.prototype),
-    stack: this.errorStack()
-  });
+  // Parents.complete installs missing descriptors from the image's initializer.
+  private errorPrototype = Object.create(
+    this.objectPrototype,
+    Object.getOwnPropertyDescriptors(Error.prototype)
+  );
   private resourcesAPI: ReturnType<typeof resourceIntrinsics>;
   private errors = new Map<string, Function>();
   private errorPrototypes = new Map<Function, object>();
@@ -698,6 +699,9 @@ export class Runtime extends PageHost<ZxProgram> {
       this.nameGlobals();
     }
     Object.defineProperties(this.objectConstructor, {
+      ...(this.ownDescriptor && {
+        getOwnPropertyDescriptor: { value: this.ownDescriptor }
+      }),
       preventExtensions: { value: objectIntegrity.preventExtensions },
       freeze: { value: objectIntegrity.freeze },
       seal: { value: objectIntegrity.seal },
@@ -728,10 +732,23 @@ export class Runtime extends PageHost<ZxProgram> {
     });
     this.depth = 0;
   }
+  // Host objects and image operations share parent validation and lazy resolution.
+  setParent(args: any[]) {
+    strictOperands(args, 2, false);
+    if (args[1] !== null && Object(args[1]) !== args[1]) {
+      throw Error("a parent must be an object or null");
+    }
+    this.parents?.follow(args[1]);
+    return Number(Reflect.setPrototypeOf(args[0], args[1]));
+  }
+
   // Host intrinsics, including functions returned by built-in methods, share
   // the same prototype identities as values created directly by guest code.
-  private prototypeOf(value: unknown) {
+  private prototypeOf(value: unknown, realm: "host" | "guest" = "guest") {
     const parent = Object.getPrototypeOf(value);
+    if (realm === "host") {
+      return parent;
+    }
     if (
       this.awaitableParent !== undefined &&
       parent === this.promises.ZxPromise.prototype
@@ -769,9 +786,6 @@ export class Runtime extends PageHost<ZxProgram> {
         return own;
       }
     }.getOwnPropertyDescriptor;
-    Object.defineProperty(this.objectConstructor, "getOwnPropertyDescriptor", {
-      value: this.ownDescriptor
-    });
   }
   // A program's Math or Date is not the page's. The program tells its own by name.
   private languageGlobal(key: unknown, value: unknown) {
@@ -780,48 +794,6 @@ export class Runtime extends PageHost<ZxProgram> {
       this.pageGlobals.get(key) === value
       ? ((this.hostScope ?? document) as any)["[[language]]"]?.(key)
       : undefined;
-  }
-  // Error.prototype.stack: errors tell their trace, and a write gives an object its own.
-  private errorStack(): PropertyDescriptor {
-    const parent = () => this.errorPrototype;
-    const checked = (value: unknown) => {
-      if (Object(value) !== value) {
-        throw new TypeError("Error.prototype.stack needs an object");
-      }
-      return value as object;
-    };
-    const refuse = () => {
-      throw new TypeError("Cannot set the stack of this object");
-    };
-    const { get, set } = Object.getOwnPropertyDescriptor(
-      {
-        get stack(): unknown {
-          const it = checked(this);
-          if (!isError(it)) {
-            return undefined;
-          }
-          return stackAccessor?.get
-            ? Reflect.apply(stackAccessor.get, it, [])
-            : Reflect.getOwnPropertyDescriptor(it, "stack")?.value;
-        },
-        set stack(value: unknown) {
-          const it = checked(this);
-          if (typeof value !== "string" || it === parent()) {
-            refuse();
-          }
-          const fresh = { value, writable: true, enumerable: true, configurable: true };
-          if (
-            !(Reflect.getOwnPropertyDescriptor(it, "stack")
-              ? Reflect.set(it, "stack", value, it)
-              : Reflect.defineProperty(it, "stack", fresh))
-          ) {
-            refuse();
-          }
-        }
-      },
-      "stack"
-    )!;
-    return { get, set, configurable: true, enumerable: false };
   }
   private hasPrototype(value: unknown, prototype: object) {
     for (let p = this.prototypeOf(value); p !== null; p = this.prototypeOf(p)) {
@@ -919,15 +891,32 @@ export class Runtime extends PageHost<ZxProgram> {
   }
 
   // A value from the browser: its promises and dates become those of the program.
-  private adopted(value: unknown) {
-    if (this.dates && value instanceof Date && !objectStates.has(value)) {
-      const { key, parent } = this.dates;
-      const time = value.getTime();
-      Object.setPrototypeOf(value, parent);
-      setObjectState([value, key, "Date", time], this);
+  private adopted(value: object, dates: typeof this.dates | null = this.dates) {
+    if (isZxPromise(value)) {
       return value;
     }
-    return this.fromHost(value);
+    // Inspect the immediate host prototype once. A deeper lookup can run a proxy trap.
+    const direct = this.prototypeOf(value, "host");
+    if (direct === Promise.prototype) {
+      return this.fromHost(value);
+    }
+    if (
+      dates &&
+      direct === Date.prototype &&
+      !objectStates.has(value) &&
+      isHostDate(value)
+    ) {
+      const { key, parent } = dates;
+      const time = Date.prototype.getTime.call(value);
+      attachState(value, parent, {
+        key,
+        name: "Date",
+        value: time,
+        runtime: this,
+        made: false
+      });
+    }
+    return value;
   }
 
   private stderrLine = "";
@@ -1077,12 +1066,7 @@ export class Runtime extends PageHost<ZxProgram> {
           strictOperands(args, 1, false);
           return Reflect.ownKeys(args[0]);
         case VALUE_BUILTIN.PARENT_SET:
-          strictOperands(args, 2, false);
-          if (args[1] !== null && Object(args[1]) !== args[1]) {
-            throw Error("a parent must be an object or null");
-          }
-          this.parents?.follow(args[1]);
-          return Number(Reflect.setPrototypeOf(args[0], args[1]));
+          return this.setParent(args);
         case VALUE_BUILTIN.EXTENSIONS_PREVENT:
           strictOperands(args, 1, false);
           return Number(reflectIntegrity.preventExtensions(args[0]));
@@ -1101,11 +1085,13 @@ export class Runtime extends PageHost<ZxProgram> {
           return delegatingObject(args);
         case VALUE_BUILTIN.EXOTIC_STATE:
           return delegateStates.get(Object(args[0]));
-        case VALUE_BUILTIN.STATE_SET:
+        case VALUE_BUILTIN.STATE_SET: {
+          const result = setObjectState(args, this);
           if (args[2] === "Date" && args.length === 5) {
             this.dates ??= this.datesOf(args[1], args[4] as object);
           }
-          return setObjectState(args, this);
+          return result;
+        }
         case VALUE_BUILTIN.STATE_GET: {
           const state = objectStates.get(Object(args[0]));
           return state && state.key === args[1] ? state.value : undefined;
@@ -1551,7 +1537,9 @@ export class Runtime extends PageHost<ZxProgram> {
             name: { value: body.name, configurable: true },
             length: { value: length, configurable: true }
           });
-          if (this.trackCallers) publicFunctions.set(body, wrapped);
+          if (this.trackCallers) {
+            publicFunctions.set(body, wrapped);
+          }
           keepFacts(wrapped, { name: wrapped.name, arity: publicArity, runtime: this });
           return wrapped;
         }
@@ -1579,12 +1567,6 @@ export class Runtime extends PageHost<ZxProgram> {
           return Function.prototype.bind.call(args[0], args[1], ...args[2]);
         case VALUE_BUILTIN.METHOD_DEFINE:
           this.methods.define(args);
-          for (const [name, value] of this.methods.patterns()) {
-            if (this.stringPrototype[name] === stringDescriptors[name].value) {
-              keepFacts(value, { name });
-              Object.defineProperty(this.stringPrototype, name, { value });
-            }
-          }
           return;
         case VALUE_BUILTIN.METHODS:
           return this.normalizeResult(
@@ -2255,13 +2237,13 @@ export class Runtime extends PageHost<ZxProgram> {
     if (typeof obj === "number" && !Object.hasOwn(Number.prototype, key)) {
       return Reflect.get(this.objectPrototype, key, obj);
     }
+    const value = getProperty(obj, key);
     if (this.pageGlobals && obj === globalThis) {
-      const own = this.languageGlobal(key, obj[key]);
+      const own = this.languageGlobal(key, value);
       if (own !== undefined) {
         return own;
       }
     }
-    const value = getProperty(obj, key);
     const member = key === "promise" ? eventPromise(value) : value;
     // Web IDL attributes and methods can expose the same host promise.
     // Check only the immediate realm prototype to avoid walking proxy chains.
@@ -2269,10 +2251,7 @@ export class Runtime extends PageHost<ZxProgram> {
       this.documentLookup &&
       typeof member === "object" &&
       member !== null &&
-      !delegates.has(member) &&
-      !isZxPromise(member) &&
-      (this.prototypeOf(member) === this.promises.promiseConstructor.prototype ||
-        (this.dates && Object.getPrototypeOf(member) === Date.prototype))
+      !delegates.has(member)
     ) {
       return this.adopted(member);
     }
@@ -3201,7 +3180,7 @@ export class Runtime extends PageHost<ZxProgram> {
             const input = read(a[2]);
             const value =
               typeof input === "object" && input !== null && !delegates.has(input)
-                ? this.fromHost(input)
+                ? this.adopted(input, null)
                 : input;
             const isPromise = isZxPromise(value);
             let awaited: ZxPromise;
@@ -3628,17 +3607,26 @@ const delegateRevokers = new WeakMap<object, () => void>();
 
 // STATE_SET and STATE_GET: a module's own state in an object or function. The key
 // is compared by identity; `Object.prototype.toString` reports the name.
-type StateRuntime = { builtin(id: number): (...args: any[]) => unknown };
-const objectStates = new WeakMap<
-  object,
-  {
-    key: unknown;
-    name: string;
-    value: unknown;
-    runtime: StateRuntime;
-    made: boolean; // Whether the object was made together with its state.
+type StateRuntime = Pick<Runtime, "builtin" | "setParent">;
+
+interface ObjectState {
+  key: unknown;
+  name: string;
+  value: unknown;
+  runtime: StateRuntime;
+  made: boolean;
+}
+
+const objectStates = new WeakMap<object, ObjectState>();
+
+// Newly allocated, imported and cloned host objects must acquire the module's
+// parent before its state becomes visible. A refused change leaves no state.
+function attachState(target: object, parent: unknown, state: ObjectState) {
+  if (!state.runtime.setParent([target, parent])) {
+    throw new TypeError("Cannot attach the module's parent to a host object");
   }
->();
+  objectStates.set(target, state);
+}
 
 // The key of the state that marks a sloppy function.
 const sloppyFunctions = {};
@@ -3659,32 +3647,42 @@ function setObjectState(args: unknown[], runtime: StateRuntime) {
   const [target, key, name, value, parent] = args;
   const plain = (item: unknown) =>
     typeof item === "object" && item !== null && !Array.isArray(item);
-  if (args.length === 5 && target === undefined && Object(parent) === parent) {
-    // The browser's own interfaces, such as IndexedDB, take only a Date of the browser.
-    const made =
-      name === "Date"
-        ? Object.setPrototypeOf(new Date(NaN), parent as object)
-        : Object.create(parent as object);
-    setObjectState([made, key, name, value], runtime);
-    objectStates.get(made)!.made = true;
-    return made;
-  }
+  const create = args.length === 5 && target === undefined && Object(parent) === parent;
   if (
-    args.length !== 4 ||
-    (!plain(target) && typeof target !== "function") ||
+    (!create &&
+      (args.length !== 4 || (!plain(target) && typeof target !== "function"))) ||
     !plain(key) ||
     typeof name !== "string"
   ) {
     throw Error("a hidden state requires an ordinary object, a key object and a name");
   }
+  if (create) {
+    const state = { key, name, value, runtime, made: true };
+    if (name === "Date") {
+      // IndexedDB and structured clone require a real browser Date.
+      const date = new Date(NaN);
+      Date.prototype.setTime.call(date, value as number);
+      attachState(date, parent, state);
+      return date;
+    }
+    const record = Object.create(parent as object);
+    objectStates.set(record, state);
+    return record;
+  }
   const state = objectStates.get(target as object);
   if (state && state.key !== key) {
     throw TypeError("the object already has a state of another module");
   }
-  objectStates.set(target as object, { key, name, value, runtime, made: false });
   if (name === "Date" && isHostDate(target)) {
     Date.prototype.setTime.call(target, value as number);
   }
+  objectStates.set(target as object, {
+    key,
+    name,
+    value,
+    runtime,
+    made: state?.made ?? false
+  });
   return undefined;
 }
 
@@ -3729,8 +3727,7 @@ function cloneWithState(value: unknown, options?: StructuredSerializeOptions) {
   found.forEach((source, i) => {
     const state = objectStates.get(source);
     const parent = state.runtime.builtin(103)(source);
-    state.runtime.builtin(VALUE_BUILTIN.PARENT_SET)(copies[i], parent);
-    objectStates.set(copies[i], { ...state });
+    attachState(copies[i], parent, { ...state });
   });
   return copy;
 }
@@ -3975,22 +3972,39 @@ for (const name of Object.getOwnPropertyNames(Date.prototype)) {
 // Top-level lexical bindings belong to the script realm, not to the global
 // object. Match the host's declaration protocol without adding public keys.
 const scriptNames = Object.create(null);
+
 function declareNames(...bindings: any[]) {
+  // Validate the complete declaration before publishing any live bindings.
+  // Repeated var declarations are allowed, lexical names must be unique.
+  const pending = Object.create(null);
+  const variables = new Set<string>();
   for (let i = 0; i < bindings.length; i += 3) {
-    if (Object.hasOwn(scriptNames, bindings[i])) {
-      throw new SyntaxError(`Identifier '${bindings[i]}' has already been declared`);
+    const key = bindings[i];
+    const get = bindings[i + 1];
+    if (
+      Object.hasOwn(scriptNames, key) ||
+      Object.hasOwn(pending, key) ||
+      (get !== undefined && variables.has(key))
+    ) {
+      throw new SyntaxError(`Identifier '${key}' has already been declared`);
+    }
+    if (get === undefined) {
+      variables.add(key);
+    } else {
+      pending[key] = { __proto__: null, get, set: bindings[i + 2] };
     }
   }
-  for (let i = 0; i < bindings.length; i += 3) {
-    const [key, get, set] = bindings.slice(i, i + 3);
-    if (get !== undefined) Object.defineProperty(scriptNames, key, { get, set });
-  }
+  Object.defineProperties(scriptNames, pending);
 }
 
 function getProperty(obj, key) {
   if (obj === globalThis) {
-    if (key === "[[Declare]]") return declareNames;
-    if (key === "[[Names]]") return scriptNames;
+    if (key === "[[Declare]]") {
+      return declareNames;
+    }
+    if (key === "[[Names]]") {
+      return scriptNames;
+    }
   }
   // Array methods are shared data properties. The call supplies the receiver.
   if (Array.isArray(obj)) {
@@ -4251,7 +4265,9 @@ function valueOperation(id: number): ((...args: any[]) => unknown) | undefined {
     case VALUE_BUILTIN.PROPERTY_SET:
       return (...args) => {
         strictOperands(args, 4, true);
-        if (immutableIndex(args[0], args[1], delegates)) return 0;
+        if (immutableIndex(args[0], args[1], delegates)) {
+          return 0;
+        }
         return Number(Reflect.set(args[0], args[1], args[2], args[3]));
       };
     case VALUE_BUILTIN.PROPERTY_HAS:

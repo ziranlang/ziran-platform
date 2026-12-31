@@ -1,6 +1,7 @@
 #include "gpu_view.h"
 #include "gpu_capture.h"
 #include "refresh.h"
+#include "../../bundle_format.h"
 #include "../../platform.h"
 #include "../../runtime/threading.h"
 #include "../gpu/pace.h"
@@ -11,6 +12,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* How long the CPU's frame outlives its last draw. The window keeps showing it, so
+ * an idle window gives it back and draws in full on the next scene or expose. */
+enum { CPU_FRAME_IDLE = 1000 };
 
 struct WindowsGpuView {
   ZxExecutor *executor;
@@ -33,6 +38,7 @@ struct WindowsGpuView {
   GpuScene *pending, **discard;
   size_t discards, discard_capacity;
   GpuHold hold;
+  COLORREF gutter; /* the page's background, for window pixels the frame lacks */
   int queued, force, failed;
   char error[256];
 };
@@ -78,10 +84,16 @@ static void open_render(void *payload) {
 
 static void late_render(void *payload);
 
+static void idle_render(void *payload) {
+  WindowsGpuView *view = payload;
+  gpu_raster_release(view->raster);
+}
+
 /* Copies the rows of RECT (left, top, width, height; NULL: all) of the CPU's frame to
- * the window. */
-static int present_cpu(WindowsGpuView *view, const int *rect, char *error,
-                       size_t capacity) {
+ * the window. A window that has grown past the frame shows GUTTER there, as Chromium
+ * does until its next frame, not what Windows left in those pixels. */
+static int present_cpu(WindowsGpuView *view, const int *rect, COLORREF gutter,
+                       char *error, size_t capacity) {
   int w, h;
   const uint32_t *pixels = gpu_raster_pixels(view->raster, &w, &h);
   if (!pixels) {
@@ -105,6 +117,16 @@ static int present_cpu(WindowsGpuView *view, const int *rect, char *error,
   int shown = dc && SetDIBitsToDevice(dc, r[0], r[1], (DWORD)r[2], (DWORD)r[3], r[0], 0,
                                       0, (UINT)r[3], pixels + (size_t)r[1] * w, &info,
                                       DIB_RGB_COLORS) != 0;
+  RECT client;
+  if (shown && !rect && GetClientRect(view->window, &client) &&
+      (client.right > w || client.bottom > h)) {
+    SelectObject(dc, GetStockObject(DC_BRUSH));
+    SetDCBrushColor(dc, gutter);
+    RECT right = {w, 0, client.right, client.bottom};
+    RECT bottom = {0, h, w < client.right ? w : client.right, client.bottom};
+    FillRect(dc, &right, GetStockObject(DC_BRUSH));
+    FillRect(dc, &bottom, GetStockObject(DC_BRUSH));
+  }
   if (dc) {
     ReleaseDC(view->window, dc);
   }
@@ -121,6 +143,7 @@ static void render(WindowsGpuView *view, int late) {
   GpuScene *next = view->pending;
   int force = view->force, failed = view->failed;
   GpuHold hold = view->hold;
+  COLORREF gutter = view->gutter;
   view->pace.interval = view->interval;
   view->pending = NULL;
   view->force = view->queued = 0;
@@ -147,7 +170,8 @@ static void render(WindowsGpuView *view, int late) {
       show = gpu_pace_due(&view->pace, scene, zx_executor_clock(), &hold);
     }
     if (scene && show) {
-      /* The CPU's frame outlives a present: an expose only shows it again. */
+      /* The CPU's frame outlives a present: an expose only shows it again, until
+       * idle_render released it. */
       result = view->raster ? gpu_raster_draw(view->raster, scene, 0)
                             : gpu_renderer_draw(view->renderer, scene, 0, force);
     }
@@ -164,13 +188,18 @@ static void render(WindowsGpuView *view, int late) {
       gpu_scene_destroy(view->scene);
       view->scene = next;
     }
-    zx_executor_alarm(view->executor, gpu_pace_next(&view->pace, view->scene, &hold),
-                      late_render, view);
+    double due = gpu_pace_next(&view->pace, view->scene, &hold);
+    if (!due && view->raster) {
+      zx_executor_alarm(view->executor, zx_executor_clock() + CPU_FRAME_IDLE,
+                        idle_render, view);
+    } else {
+      zx_executor_alarm(view->executor, due, late_render, view);
+    }
     int damage[4];
     if (view->raster) {
       int partial = result > 0 && !force && gpu_raster_damage(view->raster, damage);
       if (result >= 0 && (result > 0 || force) &&
-          !present_cpu(view, partial ? damage : NULL, error, sizeof error)) {
+          !present_cpu(view, partial ? damage : NULL, gutter, error, sizeof error)) {
         result = -1;
       }
     } else if (result > 0 &&
@@ -353,6 +382,13 @@ WindowsGpuView *windows_gpu_view_open(HWND window, const GpuCapture *capture,
   return view;
 }
 
+static void drawn(void *payload) {
+  (void)payload;
+}
+
+/* EXPOSED 1 shows the frame again even if nothing changed; 2 also waits until it is
+ * on the window (the size loop of a dragged frame shows the window when WM_SIZE
+ * returns). */
 int windows_gpu_view_draw(WindowsGpuView *view, const App *app, int exposed,
                           char *error, size_t capacity) {
   if (!view || !app) {
@@ -380,7 +416,10 @@ int windows_gpu_view_draw(WindowsGpuView *view, const App *app, int exposed,
   view->moving = moving;
   GpuScene *next = NULL;
   if (changed) {
-    next = windows_gpu_capture_scene(app, view->capture, error, capacity);
+    /* Glyph pages would copy the text masks the CPU can read in place. */
+    GpuCapture capture = *view->capture;
+    capture.own_masks = view->cpu;
+    next = windows_gpu_capture_scene(app, &capture, error, capacity);
     if (!next) {
       view->damage.valid = 0;
       return -1;
@@ -406,9 +445,18 @@ int windows_gpu_view_draw(WindowsGpuView *view, const App *app, int exposed,
     view->pending = next;
     view->hold.owners = 0;
   }
-  view->force |= exposed;
+  view->force |= exposed != 0;
+  unsigned long bg = app->bg;
+  unsigned alpha = bg == STYLE_TRANSPARENT ? 0 : style_background_alpha(bg);
+  view->gutter = RGB(((bg >> 16) & 255) * alpha / 255, ((bg >> 8) & 255) * alpha / 255,
+                     (bg & 255) * alpha / 255);
   int queued = stored ? queue_draw(view) : -1;
   pthread_mutex_unlock(&view->lock);
+  if (exposed > 1 && queued == 0 && zx_executor_call(view->executor, drawn, NULL)) {
+    view->damage.valid = 0;
+    copy_error(error, capacity, "Cannot wait for the resized frame");
+    return -1;
+  }
   if (!stored) {
     gpu_scene_destroy(next);
     view->damage.valid = 0;

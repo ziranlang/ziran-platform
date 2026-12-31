@@ -1,3 +1,4 @@
+import { keepFacts } from "./function-facts.ts";
 import { immutableBufferMethods } from "./views.ts";
 
 // The methods that an image registers for its plain values (METHOD_DEFINE), as
@@ -69,19 +70,26 @@ export class Methods {
     }
   }
 
-  // The image's functions for match, matchAll and search.
-  *patterns(): Iterable<[string, Method]> {
+  // Give each realm stable method identities before any module registers its
+  // implementations. Registration must never read or overwrite guest properties.
+  textDescriptors(original: PropertyDescriptorMap): PropertyDescriptorMap {
+    const descriptors = { ...original };
     for (const name of ["match", "matchAll", "search"]) {
-      const other = this.entries.get(`1 ${name}`)?.other;
-      if (other) {
-        const method = {
-          [name](this: unknown, _pattern: unknown) {
-            return other(this, [...arguments], method);
-          }
-        }[name] as Method;
-        yield [name, method];
-      }
+      const entries = this.entries;
+      const key = `1 ${name}`;
+      const intrinsic = original[name].value;
+      const method = {
+        [name](this: unknown, _pattern: unknown) {
+          const other = entries.get(key)?.other;
+          return other
+            ? other(this, [...arguments], method)
+            : Reflect.apply(intrinsic, this, arguments);
+        }
+      }[name] as Method;
+      keepFacts(method, { name });
+      descriptors[name] = { ...original[name], value: method };
     }
+    return descriptors;
   }
 
   // Name, core number and a function of each method of a kind, whose values have the
