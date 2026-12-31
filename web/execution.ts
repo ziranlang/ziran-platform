@@ -46,10 +46,16 @@ function asksForPage(program: ZxProgram, load: number[], next?: number[]) {
 
 // The calls of C to a terminal or the scheduler send byte strings to natives that no
 // page has, so such a function ends without them in every runner.
-const absent = ["host.terminal", "host.scheduler"];
+const absent = ["host.terminal", "host.scheduler", "host.spliceOverlap"];
 
-function makesBytes(program: ZxProgram, code: ZxProgram["functions"][number]["code"]) {
+// The TCP calls of C run only on a socket that the process provider opened, and no page
+// can open one.
+function makesBytes(
+  program: ZxProgram,
+  { name, code }: Pick<ZxProgram["functions"][number], "name" | "code">
+) {
   return (
+    !program.strings[name]?.startsWith("__c_tcp_") &&
     code.some(([op, , id]) => op === OP.TYPED_MEMORY && id === Memory.Bytes) &&
     !code.some(([op, , id]) => op === OP.NATIVE && absent.includes(program.strings[id]))
   );
@@ -69,7 +75,7 @@ export function webBindings(program?: ZxProgram): WebBindings {
     return bindings;
   }
   for (const fn of program.functions) {
-    bindings.bytes ||= makesBytes(program, fn.code);
+    bindings.bytes ||= makesBytes(program, fn);
     for (const [at, instruction] of fn.code.entries()) {
       bindings.operations.add(instruction[0]);
       if (
