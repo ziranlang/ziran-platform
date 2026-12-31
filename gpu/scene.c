@@ -129,6 +129,15 @@ struct GpuBuilder {
   int groups[GPU_MAX_GROUPS];
   float alpha[GPU_MAX_GROUPS];
   float bounds[GPU_MAX_GROUPS][4];
+  /* The display grid of the scrolled contents that hold the current command, as
+   * fractions of a pixel across and down (scrolled_grid()), of the box around them
+   * (OUTER), and that box. */
+  float phase[2], outer[2];
+#ifdef APP_SCROLLED
+  const AppScrolled *port;
+#else
+  const void *port;
+#endif
 };
 
 static const float identity[6] = {1, 0, 0, 1, 0, 0};
@@ -1088,8 +1097,8 @@ int gpu_builder_align(const GpuBuilder *b, float *x, float *y) {
   if (!shifts_only(b)) {
     return 0;
   }
-  *x = roundf((*x + m[4]) * scale) / scale - m[4];
-  *y = roundf((*y + m[5]) * scale) / scale - m[5];
+  *x = roundf((*x + m[4]) * scale + b->phase[0]) / scale - m[4];
+  *y = roundf((*y + m[5]) * scale + b->phase[1]) / scale - m[5];
   return 1;
 }
 
@@ -1281,6 +1290,8 @@ int gpu_builder_glyph(GpuBuilder *b, const GpuPixels *p, float x, float y,
 
 static void snap_box(const GpuBuilder *b, float x, float y, float w, float h,
                      float at[4], int *pw, int *ph);
+static void snap_clip(const GpuBuilder *b, float x, float y, float w, float h,
+                      float at[4]);
 
 static int clip(GpuBuilder *b, float x, float y, float w, float h, float r, int kind) {
   if (b->state.clip_count == GPU_MAX_CLIPS) {
@@ -1305,8 +1316,7 @@ static int clip(GpuBuilder *b, float x, float y, float w, float h, float r, int 
   c->box[2] = w;
   c->box[3] = h;
   if (kind != 2 && b->scene->capture.scale != 1) {
-    int across, down;
-    snap_box(b, x, y, w, h, c->box, &across, &down); /* where the clipping box is */
+    snap_clip(b, x, y, w, h, c->box); /* where the clipping box is */
   }
   c->radius = fmaxf(0, fminf(r, fminf(w, h) * .5f));
   c->kind = kind;
@@ -1709,8 +1719,9 @@ static void snap_box(const GpuBuilder *b, float x, float y, float w, float h,
   if (!shifts_only(b) || !(s > 0) || !isfinite(m[4]) || !isfinite(m[5])) {
     return;
   }
-  double x0 = round((x + m[4]) * (double)s), x1 = round((x + w + m[4]) * (double)s);
-  double y0 = round((y + m[5]) * (double)s), y1 = round((y + h + m[5]) * (double)s);
+  double px = b->phase[0], py = b->phase[1];
+  double x0 = round((x + m[4]) * (double)s + px), x1 = round((x + w + m[4]) * (double)s + px);
+  double y0 = round((y + m[5]) * (double)s + py), y1 = round((y + h + m[5]) * (double)s + py);
   if (!(x1 > x0 && y1 > y0 && x1 - x0 <= INT_MAX && y1 - y0 <= INT_MAX)) {
     return; /* thinner than a pixel: keep its coverage */
   }
@@ -1720,6 +1731,47 @@ static void snap_box(const GpuBuilder *b, float x, float y, float w, float h,
   at[3] = (float)((y1 - y0) / s);
   *pw = (int)(x1 - x0);
   *ph = (int)(y1 - y0);
+}
+
+/* As snap_box for a clip, which keeps its coverage when it is thinner than a pixel. An
+ * edge of the scrolled box itself, of a clip that cuts its contents, stays while they
+ * move: it keeps the grid of the box around it. */
+static void snap_clip(const GpuBuilder *b, float x, float y, float w, float h,
+                      float at[4]) {
+  at[0] = x;
+  at[1] = y;
+  at[2] = w;
+  at[3] = h;
+  float s = b->scene->capture.scale;
+  const float *m = b->state.matrix;
+  if (!shifts_only(b) || !(s > 0) || !isfinite(m[4]) || !isfinite(m[5])) {
+    return;
+  }
+  double edge[4] = {x + m[4], y + m[5], x + w + m[4], y + h + m[5]};
+  double phase[4] = {b->phase[0], b->phase[1], b->phase[0], b->phase[1]};
+#ifdef APP_SCROLLED
+  if (b->port) {
+    const AppClip *own[2] = {&b->port->clip, &b->port->box};
+    for (int k = 0; k < 2; k++) {
+      const AppClip *c = own[k];
+      double side[4] = {c->x, c->y, (double)c->x + c->w, (double)c->y + c->h};
+      for (int i = 0; i < 4; i++) {
+        if (edge[i] == side[i]) {
+          phase[i] = b->outer[i & 1];
+        }
+      }
+    }
+  }
+#endif
+  double x0 = round(edge[0] * s + phase[0]), x1 = round(edge[2] * s + phase[2]);
+  double y0 = round(edge[1] * s + phase[1]), y1 = round(edge[3] * s + phase[3]);
+  if (!(x1 > x0 && y1 > y0 && x1 - x0 <= INT_MAX && y1 - y0 <= INT_MAX)) {
+    return;
+  }
+  at[0] = (float)(x0 / s - m[4]);
+  at[1] = (float)(y0 / s - m[5]);
+  at[2] = (float)((x1 - x0) / s);
+  at[3] = (float)((y1 - y0) / s);
 }
 
 void gpu_builder_snap(const GpuBuilder *b, float box[4], int *width, int *height) {
@@ -3249,6 +3301,51 @@ static int glows(GpuBuilder *b, const App *a, int after) {
   return 1;
 }
 
+/* Chromium scrolls by whole display pixels, so that what a scrolled box shows keeps its
+ * pixels and only moves. Here the contents are at whole units, and at a scale such as
+ * 125 % each of them is snapped to the display grid on its own: a scroll of a unit
+ * moves some by one pixel, others by two, the heights of boxes change by a pixel, and
+ * the frame cannot be moved, only drawn again. App.scrolled tells how far the
+ * contents of each scrolled box stand from their unscrolled places: the commands
+ * FROM up to END of each box that holds command I are snapped as if they stood
+ * there, moved by the whole pixels nearest the scroll, so that every scroll moves
+ * them all alike. A fixed command stands on the window, a stuck one on its box. */
+static void scrolled_grid(GpuBuilder *b, const App *a, int i) {
+  b->phase[0] = b->phase[1] = b->outer[0] = b->outer[1] = 0;
+  b->port = NULL;
+#ifdef APP_SCROLLED
+  float s = b->scene->capture.scale;
+  const AppPaint *p = i < a->npaint ? &a->paint[i] : NULL;
+  if (s == 1 || (p && p->fixed)) {
+    return;
+  }
+  const AppScrolled *inner = NULL;
+  for (int k = 0; k < a->nscrolled && k < APP_SCROLLED; k++) {
+    const AppScrolled *e = &a->scrolled[k];
+    if (i < e->from || i >= e->end) {
+      continue;
+    }
+    b->phase[0] += e->x * s - roundf(e->x * s);
+    b->phase[1] += e->y * s - roundf(e->y * s);
+    if (!inner || e->from > inner->from || (e->from == inner->from && e->end < inner->end)) {
+      inner = e;
+    }
+  }
+  if (inner) {
+    b->outer[0] = b->phase[0] - (inner->x * s - roundf(inner->x * s));
+    b->outer[1] = b->phase[1] - (inner->y * s - roundf(inner->y * s));
+    b->port = inner;
+    if (p && p->stuck) {
+      b->phase[0] = b->outer[0];
+      b->phase[1] = b->outer[1];
+    }
+  }
+#else
+  (void)a;
+  (void)i;
+#endif
+}
+
 GpuScene *gpu_scene_capture(const App *a, const GpuCapture *capture, char *error,
                             size_t capacity) {
   if (capacity) {
@@ -3318,6 +3415,8 @@ GpuScene *gpu_scene_capture(const App *a, const GpuCapture *capture, char *error
   b.fade[0] = b.fade[1] = b.fade[2] = 0;
   b.slide = NULL;
   b.group_count = 0;
+  b.phase[0] = b.phase[1] = b.outer[0] = b.outer[1] = 0;
+  b.port = NULL;
   State stack[GPU_MAX_GROUPS];
   int motion[GPU_MAX_GROUPS];
   int depth = 0;
@@ -3335,6 +3434,7 @@ GpuScene *gpu_scene_capture(const App *a, const GpuCapture *capture, char *error
       fail(&b, "editor provider failed or unavailable");
       break;
     }
+    scrolled_grid(&b, a, i);
     int stretches = a->stretch.amount && a->stretch.from < a->stretch.to;
     int ending = open.slide && open.slide->to == i;
     if (ending) {
