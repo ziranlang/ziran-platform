@@ -72,9 +72,14 @@ static int canvas_text(void *context, const AppText *text, int width) {
   if (text->decoration) {
     cairo_set_source_rgba(draw, ink.color.red / 65535.0, ink.color.green / 65535.0,
                           ink.color.blue / 65535.0, ink.color.alpha / 65535.0);
-    const int tops[] = {text->y + face->ascent + 1, text->y + face->ascent / 2};
-    for (int i = 0; i < 2; i++) {
-      if (!(text->decoration >> i & 1)) {
+    const unsigned kinds[] = {DECORATION_UNDERLINE, DECORATION_LINE_THROUGH,
+                              DECORATION_OVERLINE};
+    const int tops[] = {text->underline_offset_set
+                            ? text->y + face->ascent + text->underline_offset
+                            : text->y + face->ascent + 1,
+                        text->y + face->ascent / 2, text->y};
+    for (int i = 0; i < 3; i++) {
+      if (!(text->decoration & kinds[i])) {
         continue;
       }
       if (text->decoration & DECORATION_STYLES) {

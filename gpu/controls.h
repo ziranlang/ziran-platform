@@ -196,9 +196,12 @@ static inline int gpu_control_button(GpuPaintText draw, void *user, GpuBuilder *
 static inline int gpu_text_decoration(GpuBuilder *b, const AppText *text, float ascent,
                                       float descent, float width) {
   float baseline = text->y + ascent;
-  const unsigned kinds[] = {DECORATION_UNDERLINE, DECORATION_LINE_THROUGH};
-  const float lines[] = {baseline + descent / 2 + 1, baseline - ascent / 3};
-  for (int i = 0; i < 2; i++) {
+  const unsigned kinds[] = {DECORATION_UNDERLINE, DECORATION_LINE_THROUGH,
+                            DECORATION_OVERLINE};
+  const float lines[] = {text->underline_offset_set ? baseline + text->underline_offset
+                                                    : baseline + descent / 2 + 1,
+                         baseline - ascent / 3, (float)text->y};
+  for (int i = 0; i < 3; i++) {
     if (!(text->decoration & kinds[i])) {
       continue;
     }
