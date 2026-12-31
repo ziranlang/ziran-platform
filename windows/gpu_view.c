@@ -40,6 +40,8 @@ struct WindowsGpuView {
   GpuHold hold;
   COLORREF gutter; /* the page's background, for window pixels the frame lacks */
   int queued, force, failed;
+  int hovered;  /* the pointer is over the window, so a wheel may come */
+  int released; /* the idle CPU frame was given back: the next draw is a whole one */
   char error[256];
 };
 
@@ -84,8 +86,19 @@ static void open_render(void *payload) {
 
 static void late_render(void *payload);
 
+/* A wheel turns on the window the pointer is over, and its first notch should move
+ * the frame, not draw it anew: while the pointer stays, so does the frame. */
 static void idle_render(void *payload) {
   WindowsGpuView *view = payload;
+  pthread_mutex_lock(&view->lock);
+  int hovered = view->hovered;
+  view->released = !hovered;
+  pthread_mutex_unlock(&view->lock);
+  if (hovered) {
+    zx_executor_alarm(view->executor, zx_executor_clock() + CPU_FRAME_IDLE, idle_render,
+                      view);
+    return;
+  }
   gpu_raster_release(view->raster);
 }
 
@@ -174,6 +187,11 @@ static void render(WindowsGpuView *view, int late) {
        * idle_render released it. */
       result = view->raster ? gpu_raster_draw(view->raster, scene, 0)
                             : gpu_renderer_draw(view->renderer, scene, 0, force);
+      if (result > 0 && view->raster) {
+        pthread_mutex_lock(&view->lock);
+        view->released = 0;
+        pthread_mutex_unlock(&view->lock);
+      }
     }
     if (result < 0) {
       if (view->raster) {
@@ -483,6 +501,22 @@ void windows_gpu_view_present(WindowsGpuView *view) {
   pthread_mutex_lock(&view->lock);
   view->force = 1;
   queue_draw(view);
+  pthread_mutex_unlock(&view->lock);
+}
+
+/* The frame of a window that the pointer arrives at comes back before the first
+ * notch, drawn in the idle moment of the arrival. */
+void windows_gpu_view_hover(WindowsGpuView *view, int inside) {
+  if (!view || !view->cpu) {
+    return;
+  }
+  pthread_mutex_lock(&view->lock);
+  int arrived = inside && !view->hovered && view->released;
+  view->hovered = inside;
+  if (arrived) {
+    view->force = 1;
+    queue_draw(view);
+  }
   pthread_mutex_unlock(&view->lock);
 }
 
