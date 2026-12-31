@@ -403,10 +403,11 @@ export class Runtime extends PageHost<ZxProgram> {
   private promiseCatch: Function;
   private atomicsNamespace: object;
   private arrayConstructor: Function;
-  private errorPrototype = Object.create(this.objectPrototype, {
-    ...Object.getOwnPropertyDescriptors(Error.prototype),
-    stack: this.errorStack()
-  });
+  // Parents.complete installs missing descriptors from the image's initializer.
+  private errorPrototype = Object.create(
+    this.objectPrototype,
+    Object.getOwnPropertyDescriptors(Error.prototype)
+  );
   private resourcesAPI: ReturnType<typeof resourceIntrinsics>;
   private errors = new Map<string, Function>();
   private errorPrototypes = new Map<Function, object>();
@@ -783,48 +784,6 @@ export class Runtime extends PageHost<ZxProgram> {
       this.pageGlobals.get(key) === value
       ? ((this.hostScope ?? document) as any)["[[language]]"]?.(key)
       : undefined;
-  }
-  // Error.prototype.stack: errors tell their trace, and a write gives an object its own.
-  private errorStack(): PropertyDescriptor {
-    const parent = () => this.errorPrototype;
-    const checked = (value: unknown) => {
-      if (Object(value) !== value) {
-        throw new TypeError("Error.prototype.stack needs an object");
-      }
-      return value as object;
-    };
-    const refuse = () => {
-      throw new TypeError("Cannot set the stack of this object");
-    };
-    const { get, set } = Object.getOwnPropertyDescriptor(
-      {
-        get stack(): unknown {
-          const it = checked(this);
-          if (!isError(it)) {
-            return undefined;
-          }
-          return stackAccessor?.get
-            ? Reflect.apply(stackAccessor.get, it, [])
-            : Reflect.getOwnPropertyDescriptor(it, "stack")?.value;
-        },
-        set stack(value: unknown) {
-          const it = checked(this);
-          if (typeof value !== "string" || it === parent()) {
-            refuse();
-          }
-          const fresh = { value, writable: true, enumerable: true, configurable: true };
-          if (
-            !(Reflect.getOwnPropertyDescriptor(it, "stack")
-              ? Reflect.set(it, "stack", value, it)
-              : Reflect.defineProperty(it, "stack", fresh))
-          ) {
-            refuse();
-          }
-        }
-      },
-      "stack"
-    )!;
-    return { get, set, configurable: true, enumerable: false };
   }
   private hasPrototype(value: unknown, prototype: object) {
     for (let p = this.prototypeOf(value); p !== null; p = this.prototypeOf(p)) {
