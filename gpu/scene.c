@@ -358,6 +358,13 @@ static int shifts_only(const GpuBuilder *b) {
   return m[0] == 1 && m[1] == 0 && m[2] == 0 && m[3] == 1;
 }
 
+/* The display pixel nearest V, a half going down the window. round() takes a half away
+ * from zero: a box half a pixel off the grid that scrolls over the window's top or left
+ * edge would lose or gain a pixel there, and the frame could not be moved. */
+static double nearest(double v) {
+  return floor(v + .5);
+}
+
 /* A solid color over the whole scene, below everything else, is what the scene is
  * cleared to. Clearing costs a GPU next to nothing; filling costs every pixel. */
 static int becomes_background(GpuBuilder *b, float x, float y, float w, float h,
@@ -1102,8 +1109,8 @@ int gpu_builder_align(const GpuBuilder *b, float *x, float *y) {
   if (!shifts_only(b)) {
     return 0;
   }
-  *x = roundf((*x + m[4]) * scale + b->phase[0]) / scale - m[4];
-  *y = roundf((*y + m[5]) * scale + b->phase[1]) / scale - m[5];
+  *x = (float)(nearest((*x + m[4]) * scale + b->phase[0]) / scale - m[4]);
+  *y = (float)(nearest((*y + m[5]) * scale + b->phase[1]) / scale - m[5]);
   return 1;
 }
 
@@ -1729,10 +1736,10 @@ static void snap_box(const GpuBuilder *b, float x, float y, float w, float h,
     return;
   }
   double px = b->phase[0], py = b->phase[1];
-  double x0 = round((x + m[4]) * (double)s + px),
-         x1 = round((x + w + m[4]) * (double)s + px);
-  double y0 = round((y + m[5]) * (double)s + py),
-         y1 = round((y + h + m[5]) * (double)s + py);
+  double x0 = nearest((x + m[4]) * (double)s + px),
+         x1 = nearest((x + w + m[4]) * (double)s + px);
+  double y0 = nearest((y + m[5]) * (double)s + py),
+         y1 = nearest((y + h + m[5]) * (double)s + py);
   if (!(x1 > x0 && y1 > y0 && x1 - x0 <= INT_MAX && y1 - y0 <= INT_MAX)) {
     return; /* thinner than a pixel: keep its coverage */
   }
@@ -1774,8 +1781,8 @@ static void snap_clip(const GpuBuilder *b, float x, float y, float w, float h,
     }
   }
 #endif
-  double x0 = round(edge[0] * s + phase[0]), x1 = round(edge[2] * s + phase[2]);
-  double y0 = round(edge[1] * s + phase[1]), y1 = round(edge[3] * s + phase[3]);
+  double x0 = nearest(edge[0] * s + phase[0]), x1 = nearest(edge[2] * s + phase[2]);
+  double y0 = nearest(edge[1] * s + phase[1]), y1 = nearest(edge[3] * s + phase[3]);
   if (!(x1 > x0 && y1 > y0 && x1 - x0 <= INT_MAX && y1 - y0 <= INT_MAX)) {
     return;
   }
@@ -1888,7 +1895,7 @@ static int shadow_draw(GpuBuilder *b, const AppRect *r, const BoxShadow *s,
   const float *m = b->state.matrix;
   for (int i = 0; i < 2 && shifts_only(b); i++) {
     if (isfinite(m[4 + i])) {
-      at[i] = roundf((at[i] + m[4 + i]) * scale) / scale - m[4 + i];
+      at[i] = (float)(nearest((at[i] + m[4 + i]) * scale) / scale - m[4 + i]);
     }
   }
   /* Nothing of it shows in the box. Between the corners, leave that out. The box can
@@ -2958,7 +2965,7 @@ static void whole_step(const GpuScene *s, const GpuMotion *m, const AppPose *to,
     }
   }
   for (int i = 4; i < 6; i++) {
-    step[i] = (round((o[i] + b[i]) * scale) - round((o[i] + a[i]) * scale)) / scale;
+    step[i] = (nearest((o[i] + b[i]) * scale) - nearest((o[i] + a[i]) * scale)) / scale;
   }
 }
 
