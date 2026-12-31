@@ -8,6 +8,8 @@
 #include "../gpu/raster.h"
 #include "../../ui/damage.h"
 #include "../../zx/frames.h"
+#include <dwmapi.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,6 +18,10 @@
 /* How long the CPU's frame outlives its last draw. The window keeps showing it, so
  * an idle window gives it back and draws in full on the next scene or expose. */
 enum { CPU_FRAME_IDLE = 1000 };
+
+/* How long after a vertical blank the desktop compositor has taken the window's
+ * picture: it composes right after the blank, for the one that follows. */
+#define COMPOSE_LEAD 1.5
 
 struct WindowsGpuView {
   ZxExecutor *executor;
@@ -41,6 +47,8 @@ struct WindowsGpuView {
   COLORREF gutter; /* the page's background, for window pixels the frame lacks */
   int queued, force, failed;
   char error[256];
+  double blank; /* the vertical blank the compositor told of last, in the frame clock */
+  int blanks;   /* how many in a row fell a whole number of refreshes apart */
 };
 
 static void take_discards(WindowsGpuView *view, GpuScene ***scenes, size_t *count) {
@@ -309,6 +317,55 @@ static void follow_monitor(WindowsGpuView *view, int force) {
   zx_ui_frame_interval(interval);
 }
 
+/* Tells the UI where the display is in its refresh, as the compositor reports it
+ * (dwmapi, loaded on first use; Chromium reads the same, ui/gl/vsync_provider_win.cc),
+ * in the frame clock: a frame begun right after the compositor took the last picture
+ * has the whole refresh to be drawn and presented before it takes the next, so every
+ * refresh shows one new picture, none two and none the old one again. A compositor
+ * that tells of another refresh rate than the monitor's, or nothing, is left alone:
+ * the UI then keeps its own cadence. So is one whose blanks do not keep to the
+ * refresh: an idle desktop's compositor wakes on a timer, some 15 ms apart, and
+ * reports those times; while it composes every refresh they fall a whole number of
+ * refreshes apart, three in a row before the UI follows them. */
+static void follow_compositor(WindowsGpuView *view) {
+  typedef HRESULT(WINAPI * TimingFn)(HWND, DWM_TIMING_INFO *);
+  static TimingFn timing;
+  static LARGE_INTEGER frequency;
+  static int loaded;
+  if (!loaded) {
+    loaded = 1;
+    HMODULE dwmapi = LoadLibraryExW(L"dwmapi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (dwmapi) {
+      timing = (TimingFn)(void (*)(void))GetProcAddress(dwmapi,
+                                                        "DwmGetCompositionTimingInfo");
+    }
+    QueryPerformanceFrequency(&frequency);
+  }
+  DWM_TIMING_INFO info = {.cbSize = sizeof info};
+  LARGE_INTEGER counter;
+  if (!timing || !frequency.QuadPart || timing(NULL, &info) != S_OK ||
+      !QueryPerformanceCounter(&counter)) {
+    return;
+  }
+  double period = (double)info.qpcRefreshPeriod * 1000 / (double)frequency.QuadPart;
+  if (fabs(period - view->interval) > view->interval / 50) {
+    return;
+  }
+  /* The counter and the frame clock run alike; only their origins may differ. */
+  double blank =
+      zx_executor_clock() + ((double)info.qpcVBlank - (double)counter.QuadPart) * 1000 /
+                                (double)frequency.QuadPart;
+  double last = view->blank, off = fmod(fabs(blank - last), period);
+  if (blank == last) {
+    return;
+  }
+  view->blank = blank;
+  view->blanks = last && fmin(off, period - off) < period / 8 ? view->blanks + 1 : 0;
+  if (view->blanks >= 2) {
+    zx_ui_frame_phase(blank + COMPOSE_LEAD);
+  }
+}
+
 static int queue_draw(WindowsGpuView *view) {
   if (view->queued) {
     return 0;
@@ -405,6 +462,7 @@ int windows_gpu_view_draw(WindowsGpuView *view, const App *app, int exposed,
     return -1;
   }
   follow_monitor(view, 0);
+  follow_compositor(view);
   AppClip damage;
   int changed = ui_damage_update(&view->damage, app, &damage);
   /* Moving views may have left the places of the last scene. */

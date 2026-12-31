@@ -1072,6 +1072,25 @@ static void fine_timer(int timeout_ms) {
   }
 }
 
+/* A timed wait ends on the timer tick after its timeout, up to a millisecond late
+ * even at the fine tick; a frame that follows the display's refresh wants its moment
+ * (zx_ui_frame_phase). A high-resolution timer (Windows 10 1803 on) ends it there.
+ * Returns the timer to wait on, set for TIMEOUT_MS, or NULL. */
+static HANDLE frame_timer(int timeout_ms) {
+  static HANDLE timer;
+  static int tried;
+  if (!tried) {
+    tried = 1;
+    timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                   TIMER_ALL_ACCESS);
+  }
+  if (!timer || !windows_fine_wait(timeout_ms, 0)) {
+    return NULL;
+  }
+  LARGE_INTEGER due = {.QuadPart = -(LONGLONG)timeout_ms * 10000};
+  return SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE) ? timer : NULL;
+}
+
 /* Wait for window messages, the timeout or a wake handle; then pump every
  * pending message. Sockets do not signal through MsgWaitForMultipleObjectsEx
  * without a WSA event, so a socket descriptor degrades to timeout polling
@@ -1079,10 +1098,17 @@ static void fine_timer(int timeout_ms) {
 static int wait_for_events(int timeout_ms, const HANDLE *handles, int count) {
   fine_timer(timeout_ms);
   DWORD span = timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms;
+  HANDLE waited[2 + WAKE_SLOTS], timer = frame_timer(timeout_ms);
+  if (timer) {
+    memcpy(waited, handles, (size_t)count * sizeof *handles);
+    waited[count] = timer;
+    handles = waited;
+    span = INFINITE;
+  }
   DWORD result =
-      MsgWaitForMultipleObjectsEx((DWORD)count, handles, span,
+      MsgWaitForMultipleObjectsEx((DWORD)count + (timer != NULL), handles, span,
                                   QS_ALLINPUT | QS_ALLPOSTMESSAGE, MWMO_INPUTAVAILABLE);
-  if (result == WAIT_OBJECT_0 + (DWORD)count) {
+  if (result == WAIT_OBJECT_0 + (DWORD)count + (timer != NULL)) {
     MSG message;
     int pumping = win.pumping;
     win.pumping = 1;
