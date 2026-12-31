@@ -514,13 +514,14 @@ export class Runtime extends PageHost<ZxProgram> {
     // Some hosts omit the window dictionary member. Observe it exactly once,
     // including inherited getters, and enforce the Fetch null-only constraint.
     if (typeof Request !== "undefined") {
+      const construct = this.builtin(VALUE_BUILTIN.CONSTRUCT);
       this.realmConstructors.set(
         Request,
         new Proxy(Request, {
           construct(target, args, newTarget) {
             const init = args[1];
             if (Object(init) !== init) {
-              return Reflect.construct(target, args, newTarget);
+              return construct(target, args, newTarget);
             }
             let checked = false;
             const checkWindow = () => {
@@ -536,7 +537,7 @@ export class Runtime extends PageHost<ZxProgram> {
             args[1] = new Proxy(Object.create(null), {
               get: (_, key) => (key === "window" ? checkWindow() : init[key])
             });
-            const request = Reflect.construct(target, args, newTarget);
+            const request = construct(target, args, newTarget);
             checkWindow();
             return request;
           }
