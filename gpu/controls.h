@@ -192,36 +192,4 @@ static inline int gpu_control_button(GpuPaintText draw, void *user, GpuBuilder *
   }
   return gpu_button_label(user, b, button, draw);
 }
-
-static inline int gpu_text_decoration(GpuBuilder *b, const AppText *text, float ascent,
-                                      float descent, float width) {
-  float baseline = text->y + ascent;
-  const unsigned kinds[] = {DECORATION_UNDERLINE, DECORATION_LINE_THROUGH,
-                            DECORATION_OVERLINE};
-  const float lines[] = {text->underline_offset_set ? baseline + text->underline_offset
-                                                    : baseline + descent / 2 + 1,
-                         baseline - ascent / 3, (float)text->y};
-  for (int i = 0; i < 3; i++) {
-    if (!(text->decoration & kinds[i])) {
-      continue;
-    }
-    if (text->decoration & DECORATION_STYLES) {
-      if (!gpu_decoration_line(b, text, floorf(lines[i]), width)) {
-        return 0;
-      }
-      continue;
-    }
-    AppClip line = {text->x, (int)lines[i], (int)ceilf(width), 1};
-    if (text->clip_w > 0) {
-      line = app_clip_intersect(
-          line, (AppClip){text->clip_x, text->clip_y, text->clip_w, text->clip_h});
-    }
-    if (line.w > 0 && line.h > 0 &&
-        !gpu_builder_rect(b, line.x, line.y, line.w, line.h, 0, 0,
-                          text->decoration_color, 0)) {
-      return 0;
-    }
-  }
-  return 1;
-}
 #endif

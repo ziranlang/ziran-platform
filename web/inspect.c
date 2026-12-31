@@ -337,10 +337,12 @@ static void style_fields(const Bundle *b, int tag, const Node *n, const Style *s
   property("overflow-x", "%s", overflow(st->overflow_x));
   property("overflow-y", "%s", overflow(st->overflow_y));
   static const char *const fits[] = {"fill", "contain", "cover", "none", "scale-down"};
-  property("object-fit", "%s", st->object_fit < 5 ? fits[st->object_fit] : "fill");
+  property("object-fit", "%s",
+           st->object_fit < sizeof fits / sizeof fits[0] ? fits[st->object_fit]
+                                                         : "fill");
   static const char *const aligns[] = {"start", "center", "right", "left", "end"};
   property("text-align", "%s", aligns[st->text_align]);
-  char lines[32] = "";
+  char lines[sizeof " underline overline line-through"] = "";
   if (st->decoration & DECORATION_UNDERLINE) {
     strcat(lines, " underline");
   }
@@ -351,6 +353,13 @@ static void style_fields(const Bundle *b, int tag, const Node *n, const Style *s
     strcat(lines, " line-through");
   }
   property("text-decoration-line", "%s", *lines ? lines + 1 : "none");
+  if (st->underline_offset_mode == UNDERLINE_OFFSET_EM) {
+    property("text-underline-offset", "%g%%", st->underline_offset * 100);
+  } else if (st->underline_offset_mode == UNDERLINE_OFFSET_PX) {
+    length("text-underline-offset", st->underline_offset);
+  } else {
+    property("text-underline-offset", "auto");
+  }
   if (st->flags & STYLE_LETTER_SPACING) {
     length("letter-spacing", st->letter_spacing);
   } else {

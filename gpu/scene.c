@@ -951,7 +951,7 @@ int gpu_picture_reduction(const AppImage *source, int w, int h) {
               (source->resource < 0 && source->object_fit != OBJECT_COVER);
   int scale = 1;
   for (;;) {
-    int wide = w / (scale * 2) >= source->w, high = h / (scale * 2) >= source->h;
+    int wide = w / scale / 2 >= source->w, high = h / scale / 2 >= source->h;
     if (whole ? !wide && !high : !wide || !high) {
       return scale;
     }
@@ -1729,8 +1729,10 @@ static void snap_box(const GpuBuilder *b, float x, float y, float w, float h,
     return;
   }
   double px = b->phase[0], py = b->phase[1];
-  double x0 = round((x + m[4]) * (double)s + px), x1 = round((x + w + m[4]) * (double)s + px);
-  double y0 = round((y + m[5]) * (double)s + py), y1 = round((y + h + m[5]) * (double)s + py);
+  double x0 = round((x + m[4]) * (double)s + px),
+         x1 = round((x + w + m[4]) * (double)s + px);
+  double y0 = round((y + m[5]) * (double)s + py),
+         y1 = round((y + h + m[5]) * (double)s + py);
   if (!(x1 > x0 && y1 > y0 && x1 - x0 <= INT_MAX && y1 - y0 <= INT_MAX)) {
     return; /* thinner than a pixel: keep its coverage */
   }
@@ -3336,7 +3338,8 @@ static void scrolled_grid(GpuBuilder *b, const App *a, int i) {
     }
     b->phase[0] += e->x * s - roundf(e->x * s);
     b->phase[1] += e->y * s - roundf(e->y * s);
-    if (!inner || e->from > inner->from || (e->from == inner->from && e->end < inner->end)) {
+    if (!inner || e->from > inner->from ||
+        (e->from == inner->from && e->end < inner->end)) {
       inner = e;
     }
   }

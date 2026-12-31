@@ -212,10 +212,6 @@ int windows_gpu_text(GpuBuilder *builder, WindowsTextFont *font, const AppText *
   if (!raster) {
     return 0;
   }
-  AppClip clip = {0, 0, 1 << 30, 1 << 30};
-  if (text->clip_w > 0) {
-    clip = (AppClip){text->clip_x, text->clip_y, text->clip_w, text->clip_h};
-  }
   if (raster->mask) {
     float x = (float)text->x, y = (float)(text->y + font->ascent), part[4];
     gpu_builder_align(builder, &x, &y);
@@ -236,31 +232,6 @@ int windows_gpu_text(GpuBuilder *builder, WindowsTextFont *font, const AppText *
       }
     }
   }
-  if (text->decoration) {
-    const unsigned kinds[] = {DECORATION_UNDERLINE, DECORATION_LINE_THROUGH,
-                              DECORATION_OVERLINE};
-    const int y[] = {text->underline_offset_set
-                         ? text->y + font->ascent + text->underline_offset
-                         : text->y + font->ascent + font->descent / 2 + 1,
-                     text->y + font->ascent - font->ascent / 3, text->y};
-    for (int i = 0; i < 3; ++i) {
-      if (!(text->decoration & kinds[i])) {
-        continue;
-      }
-      if (text->decoration & DECORATION_STYLES) {
-        if (!gpu_decoration_line(builder, text, (float)y[i], (float)raster->width)) {
-          return 0;
-        }
-        continue;
-      }
-      AppClip line =
-          app_clip_intersect((AppClip){text->x, y[i], raster->width, 1}, clip);
-      if (line.w > 0 && line.h > 0 &&
-          !gpu_builder_line(builder, (float)line.x, (float)line.y, (float)line.w,
-                            (float)line.h, text->decoration_color)) {
-        return 0;
-      }
-    }
-  }
-  return 1;
+  return gpu_text_decoration(builder, text, font->ascent, font->descent, raster->width,
+                             1, text->y + font->ascent - font->ascent / 3);
 }

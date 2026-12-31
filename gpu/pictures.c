@@ -631,7 +631,7 @@ int gpu_picture_wanted(int id) {
 /* How far SOURCE, in display pixels, lets a picture of W by H be reduced. */
 static int reduction(const AppImage *source, int w, int h) {
   int scale = gpu_picture_reduction(source, w, h), longest = w > h ? w : h;
-  while (source->decode_edge > 0 && longest / (scale * 2) >= source->decode_edge) {
+  while (source->decode_edge > 0 && longest / scale / 2 >= source->decode_edge) {
     scale *= 2;
   }
   while (longest / scale > 16384 || (int64_t)(w / scale) * (h / scale) > 16777216) {
@@ -866,6 +866,7 @@ static void finish(Job *job, const AppImage *source, int prepared) {
   if (job->state == Queued) {
     job->source.w = source->w;
     job->source.h = source->h;
+    job->source.object_fit = source->object_fit;
     pthread_mutex_unlock(&work.lock);
     store.host.decode(job->id, source, 1);
     pthread_mutex_lock(&work.lock);
@@ -970,6 +971,7 @@ static int later(const AppImage *source, int mask, int awaited, int prepared, in
     if (job->state == Queued) {
       job->source.w = source->w;
       job->source.h = source->h;
+      job->source.object_fit = source->object_fit;
       job->paged |= app_page_image(source);
     }
     job->awaited |= awaited;

@@ -205,7 +205,8 @@ int web_gpu_capture_text(void *user, GpuBuilder *b, const AppText *text) {
   if (!emit(b, t, text, scale, x0, y0)) {
     return 0;
   }
-  return gpu_text_decoration(b, text, ascent, descent, t->metrics[6]);
+  return gpu_text_decoration(b, text, ascent, descent, t->metrics[6], 0,
+                             text->y + ascent - ascent / 3);
 }
 
 unsigned long web_gpu_control_text(AppAppearance appearance, unsigned long color) {
