@@ -942,7 +942,12 @@ int gpu_picture_reduction(const AppImage *source, int w, int h) {
   if (part || (source->tinted && !source->html) || source->w <= 0 || source->h <= 0) {
     return 1;
   }
+  /* object-fit: none shows every pixel; scale-down shrinks only as contain does. */
+  if (source->object_fit == OBJECT_NONE) {
+    return 1;
+  }
   int whole = source->object_fit == OBJECT_CONTAIN ||
+              source->object_fit == OBJECT_SCALE_DOWN ||
               (source->resource < 0 && source->object_fit != OBJECT_COVER);
   int scale = 1;
   for (;;) {
