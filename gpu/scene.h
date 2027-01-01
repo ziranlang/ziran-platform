@@ -32,6 +32,9 @@ typedef struct {
   /* The target's size in device pixels, for hosts whose window need not be a whole
    * number of layout units; zero takes the scene's size or the renderer's viewport. */
   int output_width, output_height;
+  /* Layout units that the target shows above the scene, and its whole height then, or
+   * zeros. What is beyond the scene is black until something draws there. */
+  float above, tall;
   /* Factors of the text kinds' gamma correction; zeros leave coverage as it is. */
   float text_gamma[4];
   int picture; /* Capture only the detached layer. */

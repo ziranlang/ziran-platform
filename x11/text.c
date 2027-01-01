@@ -81,26 +81,45 @@ struct X11TextCache {
   char text[TEXT_CACHE_BYTES];
 };
 
+static void set_attributes(const X11TextFont *font, PangoLayout *layout,
+                           float spacing) {
+  PangoAttrList *attributes = pango_attr_list_new();
+  if (font->features) {
+    pango_attr_list_insert(attributes, pango_attr_font_features_new(font->features));
+  }
+  if (spacing) {
+    pango_attr_list_insert(
+        attributes, pango_attr_letter_spacing_new((int)lroundf(spacing * PANGO_SCALE)));
+  }
+  pango_layout_set_attributes(layout, attributes);
+  pango_attr_list_unref(attributes);
+}
+
 /* Pango uses the same Fontconfig matching and shaping as GTK. Reuse the
  * same shaped layout for measurement and paint when short text repeats. */
 X11TextFont *x11_text_font_open(const char *families, float size, int weight,
-                                int italic) {
+                                int italic, const char *axes, const char *features) {
   X11TextFont *font = calloc(1, sizeof *font);
   if (!font) {
     abort();
   }
+  font->features = *features ? g_strdup(features) : NULL;
   PangoFontMap *map = pango_cairo_font_map_get_default();
   PangoContext *context = pango_font_map_create_context(map);
   PangoFontDescription *description = pango_font_description_new();
   if (web_fonts) {
     /* CSS optical sizing follows the used font size in CSS pixels. */
-    char number[G_ASCII_DTOSTR_BUF_SIZE], variation[sizeof number + 5];
+    char number[G_ASCII_DTOSTR_BUF_SIZE];
     g_ascii_dtostr(number, sizeof number, size);
-    snprintf(variation, sizeof variation, "opsz=%s", number);
+    char *variation = g_strconcat("opsz=", number, *axes ? "," : "", axes, NULL);
     pango_font_description_set_variations(description, variation);
+    g_free(variation);
     pango_context_set_round_glyph_positions(context, FALSE);
   } else if (display_options) {
     pango_cairo_context_set_font_options(context, display_options);
+  }
+  if (!web_fonts && *axes) {
+    pango_font_description_set_variations(description, axes);
   }
   pango_font_description_set_family(description, families);
   pango_font_description_set_absolute_size(description, (double)size * PANGO_SCALE);
@@ -130,6 +149,9 @@ X11TextFont *x11_text_font_open(const char *families, float size, int weight,
   }
   font->layout = pango_layout_new(context);
   pango_layout_set_single_paragraph_mode(font->layout, TRUE);
+  if (font->features) {
+    set_attributes(font, font->layout, 0);
+  }
   pango_font_metrics_unref(metrics);
   pango_font_description_free(description);
   g_object_unref(context);
@@ -147,6 +169,7 @@ void x11_text_font_close(X11TextFont *font) {
       free(font->cache);
     }
     g_object_unref(font->layout);
+    g_free(font->features);
     free(font);
     if (!--font_count) {
       for (size_t i = 0; i < WIDTH_CACHE_SETS; i++) {
@@ -159,16 +182,6 @@ void x11_text_font_close(X11TextFont *font) {
   }
 }
 
-static void set_spacing(PangoLayout *layout, float spacing) {
-  PangoAttrList *attributes = pango_attr_list_new();
-  if (spacing) {
-    pango_attr_list_insert(
-        attributes, pango_attr_letter_spacing_new((int)lroundf(spacing * PANGO_SCALE)));
-  }
-  pango_layout_set_attributes(layout, attributes);
-  pango_attr_list_unref(attributes);
-}
-
 static PangoLayout *prepare(X11TextFont *font, const char *text, size_t length,
                             float spacing) {
   if (length > INT_MAX || !isfinite(spacing) ||
@@ -177,7 +190,7 @@ static PangoLayout *prepare(X11TextFont *font, const char *text, size_t length,
   }
   if (length >= TEXT_CACHE_BYTES) {
     if (font->spacing != spacing) {
-      set_spacing(font->layout, spacing);
+      set_attributes(font, font->layout, spacing);
       font->spacing = spacing;
     }
     pango_layout_set_text(font->layout, text, (int)length);
@@ -201,9 +214,12 @@ static PangoLayout *prepare(X11TextFont *font, const char *text, size_t length,
   if (!entry->layout) {
     entry->layout = pango_layout_new(pango_layout_get_context(font->layout));
     pango_layout_set_single_paragraph_mode(entry->layout, TRUE);
+    if (font->features) {
+      set_attributes(font, entry->layout, 0);
+    }
   }
   if (entry->spacing != spacing) {
-    set_spacing(entry->layout, spacing);
+    set_attributes(font, entry->layout, spacing);
     entry->spacing = spacing;
   }
   memcpy(entry->text, text, length);

@@ -131,7 +131,8 @@ static jclass activity_class;
 static const App *scene;
 // Bounds are paint indices, never pointers into a live image provider.
 static unsigned scene_generation;
-static jmethodID measure, font_metrics, invalidate, label, clipped_label;
+static jmethodID measure, font_metrics, letter_heights, use_fonts, paragraph,
+    invalidate, label, clipped_label;
 static jmethodID wake_decoder, decode_picture, draw_svg, draw_counter;
 static jmethodID picture_available, picture_configure, picture_enter;
 static jmethodID playback_configure, screen_on, accessibility_enabled, sample_tilt;
@@ -247,7 +248,15 @@ static struct {
   float size;
   int valid, weight, italic, value;
   PlatformFontMetrics metrics;
+  PlatformLine line; /* One of the font alone. */
 } heights[FONT_SLOTS];
+
+/* Java knows a font by its weight, with the place of its family list above that. */
+enum { FONT_SHIFT = 16 };
+
+static int face(int font, int weight) {
+  return font << FONT_SHIFT | weight;
+}
 
 static Label *short_label(const char *s) {
   uint32_t hash = 2166136261u;
@@ -308,14 +317,104 @@ static jstring draw_text(const char *s, jstring *local) {
   return entry ? entry->string : *local;
 }
 
-/* All text has the one font that ZxActivity draws. */
-void platform_use_fonts(const App *scene) {
-  (void)scene;
+static struct {
+  int count, lengths[64];
+  char names[64][8][64];
+} known_fonts;
+
+static void forget_fonts(void) {
+  for (size_t i = 0; i < TEXT_SLOTS; i++) {
+    labels[i].measured = 0;
+  }
+  memset(heights, 0, sizeof heights);
+  text_layout_clear_cache();
+}
+
+void platform_use_fonts(const App *a) {
+  int same = 0;
+  while (same < known_fonts.count && same < a->nfontstacks &&
+         known_fonts.lengths[same] == a->fontstack_len[same] &&
+         !memcmp(known_fonts.names[same], a->fontstacks[same],
+                 (size_t)a->fontstack_len[same] * sizeof *a->fontstacks[same])) {
+    same++;
+  }
+  if (same == a->nfontstacks) {
+    return;
+  }
+  if (same < known_fonts.count) {
+    forget_fonts();
+  }
+  known_fonts.count = a->nfontstacks;
+  jclass strings = (*jni)->FindClass(jni, "java/lang/String");
+  jobjectArray lists = (*jni)->NewObjectArray(jni, a->nfontstacks, strings, NULL);
+  for (int i = 0; i < a->nfontstacks; i++) {
+    char list[8 * 65 + 1] = "";
+    known_fonts.lengths[i] = a->fontstack_len[i];
+    for (int j = 0; j < a->fontstack_len[i]; j++) {
+      memcpy(known_fonts.names[i][j], a->fontstacks[i][j], sizeof *a->fontstacks[i]);
+      strcat(strcat(list, j ? "\n" : ""), a->fontstacks[i][j]);
+    }
+    jstring text = java_text(list);
+    (*jni)->SetObjectArrayElement(jni, lists, i, text);
+    (*jni)->DeleteLocalRef(jni, text);
+  }
+  (*jni)->CallBooleanMethod(jni, activity, use_fonts, lists);
+  (*jni)->DeleteLocalRef(jni, lists);
+  (*jni)->DeleteLocalRef(jni, strings);
+}
+
+int platform_paragraph(const char *text, const PlatformParagraph *way,
+                       const PlatformRun *runs, int run_count, PlatformLine **lines) {
+  enum { RUN = 4, LINE = 8 };
+
+  jint numbers[32 * RUN];
+  jfloat sizes[32 * 2];
+  if (run_count < 1 || run_count > 32) {
+    return 0;
+  }
+  for (int i = 0; i < run_count; i++) {
+    const jint run[RUN] = {runs[i].end, face(runs[i].font, runs[i].weight),
+                           runs[i].italic != 0, runs[i].box};
+    memcpy(numbers + i * RUN, run, sizeof run);
+    sizes[i * 2] = runs[i].size;
+    sizes[i * 2 + 1] = runs[i].spacing;
+  }
+  jstring string = java_text(text);
+  jintArray ints = (*jni)->NewIntArray(jni, run_count * RUN);
+  jfloatArray floats = (*jni)->NewFloatArray(jni, run_count * 2);
+  (*jni)->SetIntArrayRegion(jni, ints, 0, run_count * RUN, numbers);
+  (*jni)->SetFloatArrayRegion(jni, floats, 0, run_count * 2, sizes);
+  jintArray told = (*jni)->CallObjectMethod(
+      jni, activity, paragraph, string, (jint)way->width, (jint)way->how, ints, floats,
+      (jdouble)way->line_height, (jint)way->most);
+  const int count = (*jni)->GetArrayLength(jni, told) / LINE;
+  *lines = count ? malloc((size_t)count * sizeof **lines) : NULL;
+  if (count && !*lines) {
+    zx_error("cannot allocate the lines of a paragraph");
+  }
+  for (int i = 0; i < count; i++) {
+    jint line[LINE];
+    (*jni)->GetIntArrayRegion(jni, told, i * LINE, LINE, line);
+    (*lines)[i] = (PlatformLine){line[0], line[1], line[2], line[3],
+                                 line[4], line[5], line[6], line[7]};
+  }
+  (*jni)->DeleteLocalRef(jni, told);
+  (*jni)->DeleteLocalRef(jni, floats);
+  (*jni)->DeleteLocalRef(jni, ints);
+  (*jni)->DeleteLocalRef(jni, string);
+  return count;
+}
+
+/* Java tells it with the size of the window, before the first layout. */
+static float display_density = 1;
+
+float platform_density(void) {
+  return display_density;
 }
 
 int platform_text_width(int font, float size, int weight, int italic, float spacing,
                         const char *s) {
-  (void)font;
+  weight = face(font, weight);
   italic = italic != 0;
   Label *entry = short_label(s);
   if (entry) {
@@ -360,13 +459,15 @@ static size_t font_slot(float size, int weight, int italic) {
       return slot;
     }
   }
-  jint got[4];
+  jint got[8];
   jintArray all =
       (*jni)->CallObjectMethod(jni, activity, font_metrics, size, weight, italic);
-  (*jni)->GetIntArrayRegion(jni, all, 0, 4, got);
+  (*jni)->GetIntArrayRegion(jni, all, 0, 8, got);
   (*jni)->DeleteLocalRef(jni, all);
   heights[i].value = got[0];
   heights[i].metrics = (PlatformFontMetrics){got[1], got[1], got[2], got[3]};
+  heights[i].line = (PlatformLine){
+      .ascent = got[4], .descent = got[5], .top = got[6], .bottom = got[7]};
   heights[i].size = size;
   heights[i].weight = weight;
   heights[i].italic = italic;
@@ -375,14 +476,27 @@ static size_t font_slot(float size, int weight, int italic) {
 }
 
 int platform_text_height(int font, float size, int weight, int italic) {
-  (void)font;
-  return heights[font_slot(size, weight, italic)].value;
+  return heights[font_slot(size, face(font, weight), italic)].value;
 }
 
 PlatformFontMetrics platform_font_metrics(int font, float size, int weight,
                                           int italic) {
-  (void)font;
-  return heights[font_slot(size, weight, italic)].metrics;
+  return heights[font_slot(size, face(font, weight), italic)].metrics;
+}
+
+PlatformLine platform_font_line(int font, float size, int weight, int italic) {
+  return heights[font_slot(size, face(font, weight), italic)].line;
+}
+
+void platform_letter_heights(int font, float size, int weight, int italic,
+                             float *capital, float *small) {
+  jint got[2];
+  jintArray all = (*jni)->CallObjectMethod(jni, activity, letter_heights, size,
+                                           face(font, weight), italic != 0);
+  (*jni)->GetIntArrayRegion(jni, all, 0, 2, got);
+  (*jni)->DeleteLocalRef(jni, all);
+  *capital = (float)got[0] / 100;
+  *small = (float)got[1] / 100;
 }
 
 void platform_window_options(const PlatformWindowOptions *options) {
@@ -858,6 +972,12 @@ JNIEXPORT void JNICALL Java_com_ziran_app_ZxActivity_runtimeStart(JNIEnv *env,
   measure =
       (*env)->GetMethodID(env, activity_class, "measure", "(Ljava/lang/String;FIIF)I");
   font_metrics = (*env)->GetMethodID(env, activity_class, "fontMetrics", "(FII)[I");
+  letter_heights = (*env)->GetMethodID(env, activity_class, "letterHeights", "(FII)[I");
+  use_fonts =
+      (*env)->GetMethodID(env, activity_class, "useFonts", "([Ljava/lang/String;)Z");
+  paragraph = (*env)->GetMethodID(env, activity_class, "paragraph",
+                                  "(Ljava/lang/String;II[I[FDI)[I");
+  known_fonts.count = 0;
   find_word =
       (*env)->GetMethodID(env, activity_class, "word", "(Ljava/lang/String;I)[I");
   text_input_dictionary = dictionary_word;
@@ -1477,6 +1597,7 @@ JNIEXPORT void JNICALL Java_com_ziran_app_ZxActivity_runtimeViewport(
   /* The raster scale includes viewport rounding. Fingers and flings use the
    * display density, even when the logical width is a fractional point. */
   zx_ui_pan_density(density);
+  display_density = density;
   zx_ui_resize(width, height);
 }
 
@@ -1663,10 +1784,10 @@ Java_com_ziran_app_ZxActivity_runtimeInput(JNIEnv *env, jobject self) {
       const TextRun *run = &scene->editor.runs[k];
       units += text_input_utf16(value + previous, run->end - previous);
       previous = run->end;
-      run_length += (size_t)snprintf(rich + run_length, run_capacity - run_length,
-                                     "%zu,%g,%d,%d,%d,%u;", units, run->font.size,
-                                     run->font.weight, run->font.italic,
-                                     (int)run->color, run->decoration);
+      run_length += (size_t)snprintf(
+          rich + run_length, run_capacity - run_length, "%zu,%g,%d,%d,%d,%u;", units,
+          run->font.size, face(run->font.font, run->font.weight), run->font.italic,
+          (int)run->color, run->decoration);
     }
     /* The native editor is positioned at the field corner in its own view. */
     char transform[128] = "";
@@ -1701,7 +1822,8 @@ Java_com_ziran_app_ZxActivity_runtimeInput(JNIEnv *env, jobject self) {
         snprintf(number, sizeof number, "%d", padding[j - 18]);
       }
       if (j == 22) {
-        snprintf(number, sizeof number, "%d", scene->editor.weight);
+        snprintf(number, sizeof number, "%d",
+                 face(scene->editor.font, scene->editor.weight));
       }
       if (j == 23) {
         snprintf(number, sizeof number, "%d", scene->editor.italic);
@@ -2166,8 +2288,8 @@ static void paint_capture(JNIEnv *env, jobject canvas, int kind, int index) {
     free(masked);
     (*env)->CallVoidMethod(env, activity, clipped_label, canvas, text, t->x, t->y,
                            t->size, (jint)(capture_white ? 0xffffff : t->color),
-                           (jint)t->weight, (jint)t->italic, c.x, c.y, c.w, c.h,
-                           (jdouble)t->letter_spacing, (jint)t->decoration,
+                           (jint)face(t->font, t->weight), (jint)t->italic, c.x, c.y,
+                           c.w, c.h, (jdouble)t->letter_spacing, (jint)t->decoration,
                            (jint)t->decoration_color);
     if (local) {
       (*env)->DeleteLocalRef(env, local);
@@ -2182,7 +2304,7 @@ static void paint_capture(JNIEnv *env, jobject canvas, int kind, int index) {
     (*env)->CallVoidMethod(env, activity, label, canvas, text,
                            b->x + (b->w - width) / 2, b->y + (b->h - h) / 2, b->size,
                            (jint)(capture_white ? 0xffffff : b->foreground),
-                           (jint)b->weight, (jint)b->italic,
+                           (jint)face(b->font, b->weight), (jint)b->italic,
                            (jdouble)b->letter_spacing);
     if (local) {
       (*env)->DeleteLocalRef(env, local);
@@ -3098,10 +3220,8 @@ static void capture_prepared(const App *page) {
   scene = shown;
 }
 
-JNIEXPORT jint JNICALL Java_com_ziran_app_ZxActivity_nativeGpuCapture(JNIEnv *env,
-                                                                      jobject self,
-                                                                      jint width,
-                                                                      jint height) {
+JNIEXPORT jint JNICALL Java_com_ziran_app_ZxActivity_nativeGpuCapture(
+    JNIEnv *env, jobject self, jint width, jint height, jint above, jint below) {
   assert_runtime_owner();
   (void)self;
   jni = env;
@@ -3139,6 +3259,10 @@ JNIEXPORT jint JNICALL Java_com_ziran_app_ZxActivity_nativeGpuCapture(JNIEnv *en
                          .retain_three = capture_three,
                          .release_three = release_three,
                          .scale = capture.sx};
+  if (above || below) {
+    provider.above = (float)above / capture.sy;
+    provider.tall = (float)(above + height + below) / capture.sy;
+  }
 #if ZIRAN_ANDROID_FRAME_TIMING
   capture_work = (struct CaptureWork){0};
   provider.text = timed_text;

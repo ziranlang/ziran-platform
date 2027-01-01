@@ -153,6 +153,8 @@ static inline size_t gpu_pixel_bytes(int mask) {
 static inline void gpu_scene_span(const GpuScene *s, float span[2]) {
   int exact = s->capture.output_width > 0 && s->capture.output_height > 0;
   span[0] = exact ? s->capture.output_width / s->capture.scale : (float)s->width;
-  span[1] = exact ? s->capture.output_height / s->capture.scale : (float)s->height;
+  span[1] = s->capture.tall > 0 ? s->capture.tall
+            : exact             ? s->capture.output_height / s->capture.scale
+                                : (float)s->height;
 }
 #endif

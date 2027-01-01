@@ -1314,9 +1314,15 @@ static X11TextFont *resolve_font(int stack, float size, int weight, int italic) 
   }
   /* Text is measured before its window opens. */
   x11_text_display();
-  char families[8 * 65 + 16] = "";
+  char families[8 * 65 + 16] = "", axes[8 * 65] = "", features[8 * 65] = "";
   if (stack > 0 && stack < app.nfontstacks) {
     for (int i = 0; i < app.fontstack_len[stack]; i++) {
+      const char *name = app.fontstacks[stack][i];
+      if (*name == '@' || *name == '#') {
+        char *list = *name == '@' ? axes : features;
+        strcat(strcat(list, *list ? "," : ""), name + 1);
+        continue;
+      }
       if (families[0] && x11_text_emoji_family(app.fontstacks[stack][i])) {
         continue;
       }
@@ -1336,7 +1342,7 @@ static X11TextFont *resolve_font(int stack, float size, int weight, int italic) 
                                                  weight == 1    ? 700
                                                  : weight >= 10 ? weight * 10
                                                                 : 400,
-                                                 italic),
+                                                 italic, axes, features),
                       .stack = stack,
                       .size = size,
                       .weight = weight,

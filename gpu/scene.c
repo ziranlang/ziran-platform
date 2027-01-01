@@ -3405,6 +3405,11 @@ GpuScene *gpu_scene_capture(const App *a, const GpuCapture *capture, char *error
   if (!s->capture.scale) {
     s->capture.scale = 1;
   }
+  if (picture) {
+    s->capture.above = s->capture.tall = 0;
+  } else if (s->capture.tall > 0) {
+    s->height = (int)ceilf(s->capture.tall);
+  }
   if (!(s->capture.scale > 0 && s->capture.scale <= 16)) {
     gpu_scene_destroy(s);
     if (capacity) {
@@ -3445,6 +3450,13 @@ GpuScene *gpu_scene_capture(const App *a, const GpuCapture *capture, char *error
   if (picture) {
     b.state.matrix[4] = -layer->box.x;
     b.state.matrix[5] = -layer->box.y;
+  }
+  if (s->capture.tall > 0) {
+    const float above = s->capture.above, wide = (float)a->w;
+    b.state.matrix[5] = above;
+    gpu_builder_rect(&b, 0, -above, wide, above, 0, 0, 0, 0);
+    gpu_builder_rect(&b, 0, (float)a->h, wide, s->capture.tall - above - (float)a->h, 0,
+                     0, 0, 0);
   }
   /* Detached layers are complete paint groups. Skip their entire ranges in
    * the owner so it never retains their text, images or GPU commands. */

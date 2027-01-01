@@ -139,6 +139,10 @@ void platform_use_fonts(const App *a) {
            (size_t)a->fontstack_len[i] * sizeof *a->fontstacks[i]);
     web.families[i][0] = 0;
     for (int j = 0; j < a->fontstack_len[i] && j < 8; j++) {
+      /* A canvas has no axes or features of a font. */
+      if (*a->fontstacks[i][j] == '@' || *a->fontstacks[i][j] == '#') {
+        continue;
+      }
       append_family(web.families[i], a->fontstacks[i][j]);
     }
   }
