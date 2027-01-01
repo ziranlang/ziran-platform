@@ -38,6 +38,7 @@ struct GpuThreeFrame {
 
 struct GpuThreeCache {
   GpuThreeDecoder decode;
+  size_t idle_limit;
   Shared **entries;
   size_t count, capacity;
   unsigned serial;
@@ -329,8 +330,13 @@ GpuThreeCache *gpu_three_cache_create(GpuThreeDecoder decode) {
   GpuThreeCache *c = decode ? calloc(1, sizeof *c) : NULL;
   if (c) {
     c->decode = decode;
+    c->idle_limit = IDLE_PICTURES;
   }
   return c;
+}
+
+void gpu_three_cache_idle_limit(GpuThreeCache *c, size_t bytes) {
+  c->idle_limit = bytes;
 }
 
 GpuThreeFrame *gpu_three_frame_retain(GpuThreeFrame *frame) {
@@ -432,7 +438,7 @@ static void evict(GpuThreeCache *c) {
     c->entries[kept++] = e;
   }
   c->count = kept;
-  while (idle > IDLE_PICTURES) {
+  while (idle > c->idle_limit) {
     size_t oldest = 0;
     for (size_t i = 1; i < c->count; i++) {
       if (c->serial - c->entries[i]->age > c->serial - c->entries[oldest]->age) {

@@ -40,6 +40,7 @@
 #endif
 #include "text_mask.h"
 #include "gpu.h"
+#include "graphics_memory.h"
 #include "../gpu/pictures.h"
 #include "../../ui/svg.h"
 #ifdef ZIRAN_ANDROID_RUNNER
@@ -2088,13 +2089,11 @@ static void open_pictures(JNIEnv *env) {
   scene_lost = (*env)->GetMethodID(env, activity_class, "sceneLost", "()V");
   (*env)->GetJavaVM(env, &java);
   android_gpu_ask = ask_scene;
-  size_t memory = (size_t)sysconf(_SC_PHYS_PAGES) / 64 * (size_t)sysconf(_SC_PAGESIZE);
-  size_t most = 44 << 20;
   gpu_pictures_open(&(GpuPictureHost){.decode = picture_decode,
                                       .wake = picture_wake,
                                       .prepare_tiles = 1,
                                       .fades = 1,
-                                      .idle = memory < most ? memory : most});
+                                      .idle = android_graphics_memory().pictures});
 }
 
 static int prepare_picture(int id, int paged) {

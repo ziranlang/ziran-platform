@@ -6,6 +6,7 @@ typedef unsigned char *(*GpuThreeDecoder)(const AppImage *, int *, int *);
 typedef struct GpuThreeCache GpuThreeCache;
 typedef struct GpuThreeFrame GpuThreeFrame;
 GpuThreeCache *gpu_three_cache_create(GpuThreeDecoder);
+void gpu_three_cache_idle_limit(GpuThreeCache *, size_t bytes);
 void gpu_three_cache_destroy(GpuThreeCache *);
 /* Lets go of what the KEPT frames don't show, the oldest first, until at most BUDGET
  * bytes of textures are left of it. */

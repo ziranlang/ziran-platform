@@ -1,4 +1,5 @@
 #include "../gpu/scene.h"
+#include "../android/graphics_memory.h"
 #include "../../ui/image_draw.h"
 #include <assert.h>
 #include <limits.h>
@@ -86,6 +87,14 @@ static void pictures(void) {
 }
 
 int main(void) {
+  const size_t mib = 1u << 20;
+  for (uint64_t gb = 2; gb <= 4; gb++) {
+    AndroidGraphicsBudget budget = android_graphics_budget(gb << 30);
+    assert(budget.pictures + budget.textures <= 48 * mib);
+    assert(budget.pictures >= 8 * mib && budget.textures >= 22 * mib);
+  }
+  AndroidGraphicsBudget large = android_graphics_budget(UINT64_C(8) << 30);
+  assert(large.pictures == 44 * mib && large.textures == 48 * mib);
   pictures();
   decorations();
   return 0;
