@@ -354,6 +354,8 @@ static char *directory_lock_path(const char *directory) {
 struct HostLock {
   HANDLE file;
   OVERLAPPED range;
+  /* The file that stands for a directory, or NULL. */
+  WCHAR *name;
 };
 
 HostLock *host_lock(const char *path, int directory, int exclusive) {
@@ -372,13 +374,27 @@ HostLock *host_lock(const char *path, int directory, int exclusive) {
     free(lock);
     return NULL;
   }
-  lock->file = CreateFileW(wide, GENERIC_READ | GENERIC_WRITE,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS,
-                           FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-  DWORD error = GetLastError();
-  free(wide);
+  DWORD error;
+  for (int tries = 0;; tries++) {
+    lock->file = CreateFileW(wide, GENERIC_READ | GENERIC_WRITE,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS,
+                             FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    error = GetLastError();
+    /* Another process may be removing the file of this directory right now. */
+    if (lock->file != INVALID_HANDLE_VALUE || !directory || tries == 100 ||
+        (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION)) {
+      break;
+    }
+    Sleep(10);
+  }
+  if (directory) {
+    lock->name = wide;
+  } else {
+    free(wide);
+  }
   if (lock->file == INVALID_HANDLE_VALUE) {
     failure(error);
+    free(lock->name);
     free(lock);
     return NULL;
   }
@@ -387,6 +403,7 @@ HostLock *host_lock(const char *path, int directory, int exclusive) {
                   &lock->range)) {
     failure(GetLastError());
     CloseHandle(lock->file);
+    free(lock->name);
     free(lock);
     return NULL;
   }
@@ -397,6 +414,11 @@ void host_unlock(HostLock *lock) {
   if (lock) {
     UnlockFileEx(lock->file, 0, 1, 0, &lock->range);
     CloseHandle(lock->file);
+    /* Windows refuses this while another process has the file open. */
+    if (lock->name) {
+      DeleteFileW(lock->name);
+    }
+    free(lock->name);
     free(lock);
   }
 }
@@ -685,8 +707,17 @@ int host_rmdir(const char *path) {
   if (!wide) {
     return -1;
   }
-  BOOL ok = RemoveDirectoryW(wide);
-  DWORD error = GetLastError();
+  BOOL ok;
+  DWORD error;
+  /* A program that has just ended can still have it as its working directory. */
+  for (int tries = 0;; tries++) {
+    ok = RemoveDirectoryW(wide);
+    error = GetLastError();
+    if (ok || error != ERROR_SHARING_VIOLATION || tries == 100) {
+      break;
+    }
+    Sleep(20);
+  }
   free(wide);
   return ok ? 0 : failure(error);
 }
