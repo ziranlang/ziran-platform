@@ -3,6 +3,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
@@ -101,8 +102,25 @@ FILE *host_fopen(const char *path, const char *mode) {
   return fopen(path, mode);
 }
 
+/* tmpfile() always writes to /tmp, which can be a small part of the memory. */
+static FILE *directory_tmpfile(const char *directory) {
+  char path[PATH_MAX];
+  int length = snprintf(path, sizeof path, "%s/ziran-XXXXXX", directory);
+  int fd = length > 0 && (size_t)length < sizeof path ? mkstemp(path) : -1;
+  if (fd < 0) {
+    return NULL;
+  }
+  unlink(path);
+  FILE *file = fdopen(fd, "w+b");
+  if (!file) {
+    close(fd);
+  }
+  return file;
+}
+
 FILE *host_tmpfile(void) {
-  FILE *file = tmpfile();
+  const char *directory = getenv("TMPDIR");
+  FILE *file = directory && *directory ? directory_tmpfile(directory) : tmpfile();
   if (file && fcntl(fileno(file), F_SETFD, FD_CLOEXEC)) {
     fclose(file);
     return NULL;
