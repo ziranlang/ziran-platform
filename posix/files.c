@@ -81,7 +81,7 @@ int host_writable_directory(const char *path) {
 int host_private_directory(const char *path) {
   struct stat st;
   return !lstat(path, &st) && S_ISDIR(st.st_mode) && st.st_uid == geteuid() &&
-         !(st.st_mode & 022);
+         !(st.st_mode & 002);
 }
 
 int host_same_mount(const char *left, const char *right) {

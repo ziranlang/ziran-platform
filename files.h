@@ -37,6 +37,7 @@ int host_readable(const char *path);
 int host_same_file(const char *left, const char *right);
 int host_same_mount(const char *left, const char *right);
 int host_writable_directory(const char *path);
+/* Whether the folder is the user's own, and not open for everybody to write. */
 int host_private_directory(const char *path);
 
 FILE *host_fopen(const char *path, const char *mode);
