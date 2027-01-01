@@ -3,6 +3,9 @@
 #include "../../ui/css/border.h"
 #include "../../ui/css/gradient.h"
 #include "../../ui/masks.h"
+#if ZIRAN_ANDROID_FRAME_TIMING
+#include "../../zx/frames.h"
+#endif
 #include <limits.h>
 #include <math.h>
 #include <stdio.h>
