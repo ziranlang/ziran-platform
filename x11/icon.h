@@ -33,6 +33,47 @@ static cairo_status_t read_mascot(void *context, unsigned char *data,
 }
 #endif
 
+/* `ziran run` names the app of the image and its icon: PID, ID and ICON on lines of
+ * their own. A program that this one starts has another PID and is not that app. */
+static char *launched_app(int line) {
+  const char *launch = getenv("ZIRAN_RUN_APP");
+  char **lines = launch ? g_strsplit(launch, "\n", 3) : NULL;
+  char *result = NULL;
+  if (lines && g_strv_length(lines) == 3 && strtol(lines[0], NULL, 10) == getpid() &&
+      *lines[line]) {
+    result = g_strdup(lines[line]);
+  }
+  g_strfreev(lines);
+  return result;
+}
+
+/* The app that the program file EXE is, or NULL if nothing says. Every build of the app
+ * has the same name. Free it. */
+static char *app_identity(const char *exe) {
+  char *id = launched_app(1);
+  char *dir = g_path_get_dirname(exe), *base = g_path_get_basename(exe);
+  if (!id && !strcmp(base, "ziran-ui")) {
+    char *file = g_build_filename(dir, "ziran-app-id", NULL);
+    if (g_file_get_contents(file, &id, NULL, NULL) && !*g_strstrip(id)) {
+      g_free(id);
+      id = NULL;
+    }
+    g_free(file);
+  }
+  if (!id && !strcmp(base, "ui")) {
+    /* An installed app: APPS/ID/revisions/NUMBER/ui. */
+    char **parts = g_strsplit(exe, "/", -1);
+    guint count = g_strv_length(parts);
+    if (count > 4 && !strcmp(parts[count - 3], "revisions")) {
+      id = g_strdup(parts[count - 4]);
+    }
+    g_strfreev(parts);
+  }
+  g_free(dir);
+  g_free(base);
+  return id;
+}
+
 static void window_identity(Display *display, Window window,
                             const char *explicit_class) {
   char *exe = g_file_read_link("/proc/self/exe", NULL);
@@ -46,12 +87,8 @@ static void window_identity(Display *display, Window window,
     id = getenv("ZIRAN_INSTALLED_APP");
   }
   char *package = NULL;
-  if ((!id || !*id) && !strcmp(base, "ziran-ui")) {
-    char *file = g_build_filename(dir, "ziran-app-id", NULL);
-    if (g_file_get_contents(file, &package, NULL, NULL)) {
-      id = g_strstrip(package);
-    }
-    g_free(file);
+  if (!id || !*id) {
+    id = package = app_identity(exe ? exe : "/");
   }
   if (!id || !*id) {
     id = base;
@@ -63,8 +100,10 @@ static void window_identity(Display *display, Window window,
                   (const unsigned char *)id, strlen(id));
   char *name = g_strconcat(strrchr(id, '/') ? strrchr(id, '/') + 1 : id, ".png", NULL);
   const char *override = getenv("ZIRAN_DESKTOP_ICON");
+  char *launched = launched_app(2);
   char *paths[] = {
       g_strdup(override && g_path_is_absolute(override) ? override : ""),
+      launched ? launched : g_strdup(""),
       g_build_filename(dir, "ziran-icon.png", NULL),
       g_build_filename(dir, "assets", "icon.png", NULL),
       g_build_filename(g_get_user_data_dir(), "icons/hicolor/512x512/apps", name, NULL),

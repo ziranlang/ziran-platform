@@ -513,6 +513,39 @@ static void find_position(void *payload) {
   position->known = 1;
 }
 
+const char *platform_app_id(void) {
+  static const char *const runners[] = {"ziran-run", "ziran-ui", "zx-runner"};
+  static char id[PATH_MAX];
+  if (*id) {
+    return id;
+  }
+  char *exe = g_file_read_link("/proc/self/exe", NULL);
+  char *name = exe ? app_identity(exe) : NULL;
+  if (exe && !name) {
+    /* A program without a name of its own is the file. Another file that only ends the
+     * same is not that app, and a runner does not know what it runs. */
+    char *base = g_path_get_basename(exe);
+    int runner = 0;
+    for (size_t i = 0; i < G_N_ELEMENTS(runners); i++) {
+      runner |= !strcmp(base, runners[i]);
+    }
+    if (!runner) {
+      /* The path of a file that was replaced while it runs has this ending. */
+      if (g_str_has_suffix(exe, " (deleted)")) {
+        exe[strlen(exe) - strlen(" (deleted)")] = 0;
+      }
+      name = g_strdup(exe);
+    }
+    g_free(base);
+  }
+  if (name && strlen(name) < sizeof id) {
+    strcpy(id, name);
+  }
+  g_free(name);
+  g_free(exe);
+  return *id ? id : NULL;
+}
+
 int platform_window_position(int *x, int *y) {
   Position position = {0};
   if (app.opened) {
@@ -1738,6 +1771,17 @@ static void open_display(void *payload) {
     /* Motif decoration policy and EWMH initial state are read before mapping. */
     window_frame(window_options.decorated);
     initial_states();
+    if (window_options.placed) {
+      /* The client area goes exactly there, whatever frame the manager adds. */
+      XSizeHints place = {.flags = USPosition | PPosition | USSize | PWinGravity,
+                          .x = dpi_place_pixels(window_options.x, x11.dpi),
+                          .y = dpi_place_pixels(window_options.y, x11.dpi),
+                          .width = x11.pixel_w,
+                          .height = x11.pixel_h,
+                          .win_gravity = StaticGravity};
+      XMoveWindow(x11.d, x11.win, place.x, place.y);
+      XSetWMNormalHints(x11.d, x11.win, &place);
+    }
     XWMHints hints = {.flags = InputHint | StateHint,
                       .input = True,
                       .initial_state =
