@@ -1613,6 +1613,17 @@ static GpuImage *gradient_raster(const RasterKey *key) {
   return words ? image_wrap(bytes_from_words(words, (size_t)w * h), w, h, 0) : NULL;
 }
 
+#if ZIRAN_ANDROID_FRAME_TIMING
+/* Reports each picture of a box that takes a millisecond or more to draw. */
+static void raster_span(const char *kind, int w, int h, double start) {
+  if (zx_frame_clock() - start >= 1) {
+    char phase[48];
+    snprintf(phase, sizeof phase, "raster-%s-%dx%d", kind, w, h);
+    zx_ui_frame_span(phase, start);
+  }
+}
+#endif
+
 static GpuImage *shadow_raster(const UiMaskBox *box, const BoxShadow *shadow,
                                float scale, const UiShadowFrame *frame) {
   RasterKey key = {0};
@@ -1626,7 +1637,13 @@ static GpuImage *shadow_raster(const UiMaskBox *box, const BoxShadow *shadow,
   key.shadow.color = 0;
   GpuImage *image = raster_find(&key);
   if (!image) {
+#if ZIRAN_ANDROID_FRAME_TIMING
+    double start = zx_frame_clock();
+#endif
     image = image_wrap(ui_shadow_pixels(box, shadow, scale), frame->w, frame->h, 1);
+#if ZIRAN_ANDROID_FRAME_TIMING
+    raster_span("shadow", frame->w, frame->h, start);
+#endif
     if (image) {
       raster_store(&key, image);
     }
@@ -1658,7 +1675,14 @@ static GpuImage *raster(int kind, const AppRect *r, float scale, const AppClip *
   }
   GpuImage *image = raster_find(&key);
   if (!image) {
+#if ZIRAN_ANDROID_FRAME_TIMING
+    double start = zx_frame_clock();
+#endif
     image = kind == RasterBox ? box_raster(&key) : gradient_raster(&key);
+#if ZIRAN_ANDROID_FRAME_TIMING
+    raster_span(key.gradient_set ? "gradient" : "box", tile ? tile->w : pw,
+                tile ? tile->h : ph, start);
+#endif
     if (image) {
       raster_store(&key, image);
     }
@@ -2050,10 +2074,12 @@ static int even_border_box(GpuBuilder *b, const AppRect *r, const float *at, int
     const int y[4] = {vs[row], row == 1 ? vs[1] : vs[row + 1], ys[row], ys[row + 1]};
     ok = slice(b, part, at, n, x, y);
   }
+  /* As the other parts, the fill has no edges of its own to smooth. */
+  ok = ok && gpu_builder_rect(b, at[0] + c / s, at[1] + c / s, (pw - 2 * c) / s,
+                              (ph - 2 * c) / s, 0, 0, r->color, 0);
   b->whole = NULL;
   gpu_image_release(part);
-  return ok && gpu_builder_rect(b, at[0] + c / s, at[1] + c / s, (pw - 2 * c) / s,
-                                (ph - 2 * c) / s, 0, 0, r->color, 0);
+  return ok;
 }
 
 static int box(GpuBuilder *b, const AppRect *r) {
