@@ -2732,6 +2732,11 @@ int platform_poll(int timeout_ms, int *x, int *y, unsigned long *keysym, char *t
         *keysym = record.keysym;
       }
       if (record.mask & PlatformKey) {
+        if (!record.x && !(record.modifiers & (PlatformControl | PlatformAlt)) &&
+            ((record.text && (unsigned char)record.text[0] >= 32) ||
+             record.keysym == XK_BackSpace || record.keysym == XK_Delete)) {
+          x11_gpu_view_typing(app.gpu, record.time);
+        }
         free(app.input);
         app.input = record.text;
         if (text && textcap > 0) {

@@ -7,6 +7,7 @@
 #include "../gpu/pace.h"
 #include "../../ui/damage.h"
 #include <errno.h>
+#include <glib.h>
 #include <inttypes.h>
 #include <pthread.h>
 #include <signal.h>
@@ -36,6 +37,10 @@ struct X11GpuView {
   int warm_queued;
   size_t discards, discard_capacity;
   GpuHold hold;
+  char *typing_path;
+  double input, pending_input;
+  double total_ms, max_ms, last_write;
+  unsigned frames, over_16, over_50, over_100, written;
   int queued, force, failed, timing;
   char error[256];
 };
@@ -95,6 +100,47 @@ static void open_render(void *payload) {
   pthread_mutex_unlock(&rendering);
 }
 
+/* The UI thread keeps only the oldest queue time for a batch. Transfer it
+ * with the scene under lock, including when newer scenes replace pending ones. */
+void x11_gpu_view_typing(X11GpuView *view, double queued) {
+  if (view && view->typing_path && !view->input) {
+    view->input = queued;
+  }
+}
+
+/* Render thread only. Replace one private snapshot, never append events. */
+static void typing_report(X11GpuView *view, double started) {
+  double now = zx_executor_clock();
+  double ms = now - started;
+  if (view->frames == 1000000) {
+    view->frames = view->written = 0;
+    view->over_16 = view->over_50 = view->over_100 = 0;
+    view->total_ms = view->max_ms = 0;
+  }
+  view->frames++;
+  view->total_ms += ms;
+  view->max_ms = MAX(view->max_ms, ms);
+  view->over_16 += ms > 16;
+  view->over_50 += ms > 50;
+  view->over_100 += ms > 100;
+  if (view->frames - view->written < 8 || now - view->last_write < 5000) {
+    return;
+  }
+  view->last_write = now;
+  char data[256];
+  int size =
+      snprintf(data, sizeof data,
+               "{\"frames\":%u,\"mean_us\":%.0f,\"max_us\":%.0f,"
+               "\"over_16ms\":%u,\"over_50ms\":%u,\"over_100ms\":%u}\n",
+               view->frames, view->total_ms * 1000 / view->frames, view->max_ms * 1000,
+               view->over_16, view->over_50, view->over_100);
+  if (size > 0 && (size_t)size < sizeof data &&
+      g_file_set_contents_full(view->typing_path, data, size,
+                               G_FILE_SET_CONTENTS_CONSISTENT, 0600, NULL)) {
+    view->written = view->frames;
+  }
+}
+
 static void late_render(void *payload);
 
 static void render(X11GpuView *view, int late) {
@@ -103,6 +149,8 @@ static void render(X11GpuView *view, int late) {
   size_t discards;
   pthread_mutex_lock(&view->lock);
   GpuScene *next = view->pending;
+  double input = view->pending_input;
+  view->pending_input = 0;
   int force = view->force, failed = view->failed;
   GpuHold hold = view->hold;
   view->pending = NULL;
@@ -151,6 +199,9 @@ static void render(X11GpuView *view, int late) {
             error, sizeof error)) {
       result = -1;
     }
+  }
+  if (result > 0 && input) {
+    typing_report(view, input);
   }
   /* Submit the visible frame before releasing old tiles. Drop discarded
    * references before sweeping so they don't linger until another draw. */
@@ -309,6 +360,7 @@ X11GpuView *x11_gpu_view_open(const char *display, Window window,
     free(view);
     return NULL;
   }
+  view->typing_path = g_strdup(getenv("ZIRAN_TYPING_STATS"));
   return view;
 }
 
@@ -332,6 +384,8 @@ int x11_gpu_view_draw(X11GpuView *view, const App *app, int exposed, char *error
   /* Moving views may have left the places of the last scene. */
   int moving = app_ahead_moves(app->ahead);
   changed |= moving || view->moving;
+  double input = view->input;
+  view->input = 0;
   if (!changed && !exposed) {
     return 0;
   }
@@ -361,6 +415,9 @@ int x11_gpu_view_draw(X11GpuView *view, const App *app, int exposed, char *error
     }
   }
   if (stored && next) {
+    if (!view->pending_input) {
+      view->pending_input = input;
+    }
     view->pending = next;
     view->hold.owners = 0;
   }
@@ -443,6 +500,7 @@ void x11_gpu_view_close(X11GpuView *view) {
   zx_executor_destroy(view->executor);
   pthread_mutex_destroy(&view->lock);
   ui_damage_dispose(&view->damage);
+  g_free(view->typing_path);
   free(view->display);
   free(view);
 }
