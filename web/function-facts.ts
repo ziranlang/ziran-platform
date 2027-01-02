@@ -14,6 +14,9 @@ interface Facts {
   runtime?: object;
   // The function's number, for one without captures.
   id?: number;
+  // Set for a method that all objects of a class share: gives the callback that C
+  // bound, with what it gets first for an object.
+  shared?: (object: unknown) => (...args: unknown[]) => unknown;
 }
 
 class Returned {

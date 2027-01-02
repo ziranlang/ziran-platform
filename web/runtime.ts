@@ -587,6 +587,7 @@ export class Runtime extends PageHost<ZxProgram> {
   ) {
     super(program, host);
     this.trackCallers = program.strings.includes("SloppyFunctions");
+    holdsNumbers ||= program.strings.includes(NUMBERS);
     this.collector = host.collector;
     const runtime = this;
     if (program.parents) {
@@ -1158,6 +1159,15 @@ export class Runtime extends PageHost<ZxProgram> {
         }
         case VALUE_BUILTIN.RECEIVER_FUNCTION: {
           const [callback, context, name, length] = args;
+          if (
+            args.length === 4 &&
+            length === undefined &&
+            typeof callback === "function" &&
+            typeof name === "string" &&
+            (context === undefined || Array.isArray(context))
+          ) {
+            return sharedMethod(callback as Callback, context, name);
+          }
           if (
             args.length !== 4 ||
             typeof callback !== "function" ||
@@ -4076,14 +4086,72 @@ function getProperty(obj, key) {
   // Ordinary data reads and ZX functions need no browser receiver adapter.
   // Read the member once, including when it comes from an accessor or proxy.
   const value = obj[key];
-  if (
-    typeof obj === "object" &&
-    ((value !== undefined && typeof value !== "function" && key !== "constructor") ||
-      factsOf(value))
-  ) {
-    return value;
+  if (typeof obj === "object") {
+    if (value !== undefined && typeof value !== "function" && key !== "constructor") {
+      return value;
+    }
+    const facts = factsOf(value);
+    if (facts) {
+      return facts.shared && !Object.hasOwn(obj, key) ? facts.shared(obj) : value;
+    }
   }
   return adaptProperty(obj, key, value);
+}
+
+type Callback = (binding: unknown, args: unknown[]) => unknown;
+
+// A method that all objects of a class share, from zxv_bind_receiver() without a length.
+// A program that reads it from an object gets a function of that object, which it can call
+// without a receiver, as Lua and callbacks do.
+function sharedMethod(
+  callback: Callback,
+  context: unknown[] | undefined,
+  name: string
+) {
+  const first = (object: unknown) => (context ? [object, ...context] : object);
+  const method = {
+    [name](this: unknown, ...args: unknown[]) {
+      return callback(first(this), args);
+    }
+  }[name];
+  const shared = (object: unknown) => {
+    const binding = first(object);
+    const own = { [name]: (...args: unknown[]) => callback(binding, args) }[name];
+    keepFacts(own, { name });
+    return functionShape(own, name, 0);
+  };
+  keepFacts(method, { name, shared });
+  return functionShape(method, name, 0);
+}
+
+// A parent can say which numbers some fields of its objects hold: its record
+// "[[Numbers]]" gives a number for the name of a field. A store then converts the value
+// as an assignment to such a variable does in C and Java (parents.h of zx-runtime).
+const NUMBERS = "[[Numbers]]";
+const held: ((value: number) => number)[] = [
+  Math.fround,
+  (value) => value | 0,
+  (value) => (value << 16) >> 16,
+  (value) => (value << 24) >> 24
+];
+// Whether a program of this page has such a class.
+let holdsNumbers = false;
+
+function heldValue(object: unknown, key: PropertyKey, value: unknown) {
+  if (typeof object !== "object" || object === null || delegates.has(object)) {
+    return value;
+  }
+  const parent = Object.getPrototypeOf(object);
+  const holds =
+    parent === null || delegates.has(parent) ? undefined : parent[NUMBERS]?.[key];
+  if (typeof holds !== "number") {
+    return value;
+  }
+  return holds === held.length
+    ? Boolean(value)
+    : held[holds](
+        typeof value === "number" || typeof value === "boolean" ? Number(value) : 0
+      );
 }
 
 function adaptProperty(obj, key, value) {
@@ -4225,6 +4293,9 @@ function setProperty(obj, key, value) {
   ) {
     return;
   }
+  if (holdsNumbers) {
+    value = heldValue(obj, key, value);
+  }
   // Ordinary [[Set]] also visits the prototype of a primitive receiver.
   obj[key] = value;
 }
@@ -4304,7 +4375,9 @@ function valueOperation(id: number): ((...args: any[]) => unknown) | undefined {
     case VALUE_BUILTIN.PROPERTY_GET:
       return (...args) => {
         strictOperands(args, 3, true);
-        return Reflect.get(args[0], args[1], args[2]);
+        const value = Reflect.get(args[0], args[1], args[2]);
+        const shared = args[2] === undefined ? undefined : factsOf(value)?.shared;
+        return shared && !Object.hasOwn(args[0], args[1]) ? shared(args[2]) : value;
       };
     case VALUE_BUILTIN.PROPERTY_SET:
       return (...args) => {
@@ -4312,7 +4385,8 @@ function valueOperation(id: number): ((...args: any[]) => unknown) | undefined {
         if (immutableIndex(args[0], args[1], delegates)) {
           return 0;
         }
-        return Number(Reflect.set(args[0], args[1], args[2], args[3]));
+        const value = holdsNumbers ? heldValue(args[3], args[1], args[2]) : args[2];
+        return Number(Reflect.set(args[0], args[1], value, args[3]));
       };
     case VALUE_BUILTIN.PROPERTY_HAS:
       return (...args) => {
