@@ -2492,8 +2492,8 @@ static void finish(GpuScene *s) {
     if (g->effect) {
       texture = hash((const unsigned char *)g->effect, sizeof *g->effect);
     }
-    g->translated_fill = g->kind == GPU_DRAW;
-    g->simple = g->kind == GPU_DRAW || g->kind == GPU_GROUP_END;
+    g->translated_fill = g->kind == GPU_DRAW || g->kind == GPU_THREE;
+    g->simple = g->translated_fill || g->kind == GPU_GROUP_END;
     for (int v = g->first; v < g->first + g->count; v += 6) {
       GpuQuad *q = &s->quads[v / 6];
       const GpuVertex *x = &s->vertices[v];

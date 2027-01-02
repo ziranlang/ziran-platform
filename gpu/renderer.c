@@ -469,6 +469,17 @@ static void settle_clips(const GpuScene *s, const GpuBatch *b, float sx, float s
     out->area[k] = (int)area[k];
   }
   out->plain = b->simple && !out->count;
+  /* A canvas was sampled offscreen. Its own edges still need fractional
+   * coverage when the viewport or a transform moves them between pixels. */
+  if (out->plain && b->kind == GPU_THREE) {
+    for (int i = 0; i < 4; i++) {
+      float edge = b->extent[i] * (i % 2 ? sy : sx);
+      if (edge != floorf(edge)) {
+        out->plain = 0;
+        break;
+      }
+    }
+  }
   /* The simple program has hard edges: use it for a clipped batch only where
    * the other one's soft edges look the same. */
   for (int v = b->first; out->plain && b->clip_count && v < b->first + b->count;
@@ -2240,7 +2251,7 @@ static int draw_region(GpuRenderer *r, const GpuScene *s, unsigned fbo, int w, i
         glUniform2f(r->fill_pixel, 1 / sx, 1 / sy);
         fill_ready = 1;
       }
-      glBindTexture(GL_TEXTURE_2D, texture ? texture->storage.whole : 0);
+      glBindTexture(GL_TEXTURE_2D, texture ? texture->storage.whole : tex);
       glDrawArrays(GL_TRIANGLES, range.first, range.count);
     } else {
       set_clips(r, b, &settled, &r->general);
