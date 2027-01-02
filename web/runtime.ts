@@ -587,7 +587,14 @@ export class Runtime extends PageHost<ZxProgram> {
   ) {
     super(program, host);
     this.trackCallers = program.strings.includes("SloppyFunctions");
-    holdsNumbers ||= program.strings.includes(NUMBERS);
+    if (program.strings.includes(NUMBERS)) {
+      this.fieldValue = (object, key, value) => {
+        if (typeof object !== "object" || object === null || delegates.has(object)) {
+          return value;
+        }
+        return heldValue(this.prototypeOf(object, "host"), key, value);
+      };
+    }
     this.collector = host.collector;
     const runtime = this;
     if (program.parents) {
@@ -2149,7 +2156,9 @@ export class Runtime extends PageHost<ZxProgram> {
       }
     };
     const fn: any =
-      valueOperation(id) ?? numericOperation(this.program.numeric, id) ?? shared;
+      valueOperation(id, this.fieldValue) ??
+      numericOperation(this.program.numeric, id) ??
+      shared;
     const arity =
       id === VALUE_BUILTIN.PROPERTY_SET ||
       id === VALUE_BUILTIN.EXOTIC_NEW ||
@@ -2326,7 +2335,7 @@ export class Runtime extends PageHost<ZxProgram> {
       }
       return;
     }
-    setProperty(obj, key, value);
+    setProperty(obj, key, value, this.fieldValue);
   };
   private invokeMethod = (obj, name, args) => {
     if (
@@ -2385,6 +2394,7 @@ export class Runtime extends PageHost<ZxProgram> {
       ? { defaultView: self }
       : undefined;
   private readonly trackCallers: boolean;
+  private readonly fieldValue?: FieldValue;
   private readonly directFunctions = new Map<number, Function>();
 
   direct(id: number) {
@@ -2573,21 +2583,23 @@ export class Runtime extends PageHost<ZxProgram> {
       ? (...args) => this.schedule(frame(args, true))
       : this.synchronousFunction(id, captures, !lambda);
     if (!async && this.trackCallers) {
-      // Keep strict frames too. They hide their caller from sloppy callees.
-      fn = new Proxy(fn, {
-        apply(target, receiver, args) {
-          const parent = activeCall;
-          activeCall = { fn: publicFunctions.get(fn) ?? fn, parent };
-          try {
-            return Reflect.apply(target, receiver, args);
-          } finally {
-            activeCall = parent;
-          }
+      // A real function owns its constructor link from birth. Keep strict
+      // frames too, so they hide their caller from sloppy callees.
+      const body = fn;
+      const track = (receiver: unknown, args: unknown[]) => {
+        const parent = activeCall;
+        activeCall = { fn: publicFunctions.get(fn) ?? fn, parent };
+        try {
+          return Reflect.apply(body, receiver, args);
+        } finally {
+          activeCall = parent;
         }
-      });
-      if (Object.hasOwn(fn, "prototype")) {
-        Object.defineProperty(fn.prototype, "constructor", { value: fn });
-      }
+      };
+      fn = lambda
+        ? (...args) => track(undefined, args)
+        : function (this: unknown, ...args) {
+            return new.target ? Reflect.apply(body, this, args) : track(this, args);
+          };
     }
     if (async) {
       // The tag and constructor are inherited and may be redefined there.
@@ -4087,7 +4099,7 @@ function getProperty(obj, key) {
   // Read the member once, including when it comes from an accessor or proxy.
   const value = obj[key];
   if (typeof obj === "object") {
-    if (value !== undefined && typeof value !== "function" && key !== "constructor") {
+    if (value !== undefined && typeof value !== "function") {
       return value;
     }
     const facts = factsOf(value);
@@ -4134,14 +4146,9 @@ const held: ((value: number) => number)[] = [
   (value) => (value << 16) >> 16,
   (value) => (value << 24) >> 24
 ];
-// Whether a program of this page has such a class.
-let holdsNumbers = false;
+type FieldValue = (object: unknown, key: PropertyKey, value: unknown) => unknown;
 
-function heldValue(object: unknown, key: PropertyKey, value: unknown) {
-  if (typeof object !== "object" || object === null || delegates.has(object)) {
-    return value;
-  }
-  const parent = Object.getPrototypeOf(object);
+function heldValue(parent: any, key: PropertyKey, value: unknown) {
   const holds =
     parent === null || delegates.has(parent) ? undefined : parent[NUMBERS]?.[key];
   if (typeof holds !== "number") {
@@ -4282,7 +4289,7 @@ function adaptProperty(obj, key, value) {
   return member;
 }
 
-function setProperty(obj, key, value) {
+function setProperty(obj, key, value, fieldValue?: FieldValue) {
   if (immutableIndex(obj, key, delegates)) {
     throw new TypeError("immutable typed array");
   }
@@ -4293,8 +4300,8 @@ function setProperty(obj, key, value) {
   ) {
     return;
   }
-  if (holdsNumbers) {
-    value = heldValue(obj, key, value);
+  if (fieldValue) {
+    value = fieldValue(obj, key, value);
   }
   // Ordinary [[Set]] also visits the prototype of a primitive receiver.
   obj[key] = value;
@@ -4350,9 +4357,18 @@ function numericOperation(numeric: ZxProgram["numeric"], id: number) {
   };
 }
 
+// A raw read invokes a getter or proxy exactly once with the supplied receiver.
+function readWithReceiver(args: any[]) {
+  strictOperands(args, 3, true);
+  return Reflect.get(args[0], args[1], args[2]);
+}
+
 // The operations C modules use most. Each is a small function, which a browser
 // can optimize; the remaining ones share the large switch in builtin().
-function valueOperation(id: number): ((...args: any[]) => unknown) | undefined {
+function valueOperation(
+  id: number,
+  fieldValue?: FieldValue
+): ((...args: any[]) => unknown) | undefined {
   switch (id) {
     case VALUE_BUILTIN.SAME_VALUE:
       return (...args) => {
@@ -4374,8 +4390,7 @@ function valueOperation(id: number): ((...args: any[]) => unknown) | undefined {
       };
     case VALUE_BUILTIN.PROPERTY_GET:
       return (...args) => {
-        strictOperands(args, 3, true);
-        const value = Reflect.get(args[0], args[1], args[2]);
+        const value = readWithReceiver(args);
         const shared = args[2] === undefined ? undefined : factsOf(value)?.shared;
         return shared && !Object.hasOwn(args[0], args[1]) ? shared(args[2]) : value;
       };
@@ -4385,8 +4400,10 @@ function valueOperation(id: number): ((...args: any[]) => unknown) | undefined {
         if (immutableIndex(args[0], args[1], delegates)) {
           return 0;
         }
-        const value = holdsNumbers ? heldValue(args[3], args[1], args[2]) : args[2];
-        return Number(Reflect.set(args[0], args[1], value, args[3]));
+        if (fieldValue) {
+          args[2] = fieldValue(args[3], args[1], args[2]);
+        }
+        return Number(Reflect.set(args[0], args[1], args[2], args[3]));
       };
     case VALUE_BUILTIN.PROPERTY_HAS:
       return (...args) => {
