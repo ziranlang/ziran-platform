@@ -2050,6 +2050,33 @@ static int contains_region(const int valid[4], const int rect[4]) {
          valid[1] + valid[3] >= rect[1] + rect[3];
 }
 
+/* A scroll along one axis can expose a strip at either end. If the two
+ * rectangles join without a gap, keep the entire painted span for the
+ * return trip. Never mark a gap or a corner as drawn. */
+static int extend_region(const int old[4], int rect[4], int paint[4]) {
+  for (int axis = 0; axis < 2; axis++) {
+    int other = 1 - axis;
+    if (old[other] != rect[other] || old[other + 2] != rect[other + 2]) {
+      continue;
+    }
+    int start = rect[axis], end = start + rect[axis + 2];
+    int low = old[axis], high = low + old[axis + 2];
+    if (low <= start && start <= high && high < end) {
+      paint[axis] = high;
+      paint[axis + 2] = end - high;
+      rect[axis] = low;
+      rect[axis + 2] = end - low;
+      return 1;
+    }
+    if (start < low && low <= end && end <= high) {
+      paint[axis + 2] = low - start;
+      rect[axis + 2] = high - start;
+      return 1;
+    }
+  }
+  return 0;
+}
+
 static const char *resolve_rows =
     "vec4 shade(vec2 uv,vec2 extent){float h=float(textureSize(image,0).y/2);"
     "float y=clamp(uv.y*h-.5,0.,h-1.);float row=floor(y);"
@@ -2210,21 +2237,10 @@ static int draw_region(GpuRenderer *r, const GpuScene *s, unsigned fbo, int w, i
       }
       int same = serial && slot->serial == serial && color->w == tw && color->h == th;
       if (!same || !contains_region(slot->valid, rect)) {
-        /* Reverse scrolling often exposes just one strip of an unchanged
-         * canvas. Keep the rows that are already in the color target. */
         int paint[4];
         memcpy(paint, rect, sizeof paint);
-        const int *old = slot->valid;
-        if (same && r->host.three_region && old[0] == rect[0] && old[2] == rect[2]) {
-          int end = rect[1] + rect[3], previous = old[1] + old[3];
-          if (old[1] <= rect[1] && rect[1] < previous) {
-            paint[1] = previous;
-            paint[3] = end - previous;
-            region = 1;
-          } else if (old[1] < end && end <= previous) {
-            paint[3] = old[1] - rect[1];
-            region = 1;
-          }
+        if (same && r->host.three_region && extend_region(slot->valid, rect, paint)) {
+          region = 1;
         }
         slot->serial = 0;
         /* A single-sample canvas draws directly into the cached texture. */
