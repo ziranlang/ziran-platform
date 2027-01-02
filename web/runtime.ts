@@ -1671,6 +1671,9 @@ export class Runtime extends PageHost<ZxProgram> {
             }
             return Reflect.ownKeys({ [args[1]]: undefined })[0];
           }
+          if (args[0] === "Instance" && args.length === 3) {
+            return Object(args[1]) === args[1] && this.hasPrototype(args[1], args[2]);
+          }
           if (args[0] === "ClassPrototype" && args.length === 2) {
             // Native class heritage checks constructibility before reading
             // the prototype, including for bound functions and proxies.
