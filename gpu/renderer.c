@@ -98,6 +98,7 @@ typedef struct {
   Target color;
   uint64_t serial, used;
   size_t batch;
+  int valid[4]; /* bottom-up x, y, width and height */
 } ThreeTarget;
 
 /* At most one MiB of RGBA storage for pending uploads and scrolling. */
@@ -1972,7 +1973,8 @@ static ThreeTarget *three_target(GpuRenderer *r, uint64_t serial, size_t batch, 
   ThreeTarget *oldest = r->three, *same = NULL;
   /* Uncached canvases still reuse storage. Keep small overlays apart from
    * the full-size scratch target, including its depth attachment. */
-  if (!serial && !r->host.three_serial && (int64_t)w * h <= THREE_PIXELS / 2) {
+  if (((!serial && !r->host.three_serial) || r->host.three_region) &&
+      (int64_t)w * h <= THREE_PIXELS / 2) {
     return &r->three[1];
   }
   if (!serial || (int64_t)w * h > THREE_PIXELS) {
@@ -2014,6 +2016,38 @@ static int aligned_three(const GpuScene *s, const GpuBatch *b, float sx, float s
     }
   }
   return extent == h ? 1 : 2;
+}
+
+static int visible_three(const GpuScene *s, const GpuBatch *b, float sx, float sy,
+                         const float *span, int w, int h, int rect[4]) {
+  if (!aligned_three(s, b, sx, sy, w, h)) {
+    return 0;
+  }
+  float box[4] = {0, 0, span[0], span[1]};
+  clip_bounds(b->clips, b->clip_count, sx, sy, box);
+  const float *origin = s->vertices[b->first].position;
+  float x = origin[0] * sx, y = origin[1] * sy;
+  if (x >= box[2] * sx || y >= box[3] * sy || x + w <= box[0] * sx ||
+      y + h <= box[1] * sy) {
+    return 0;
+  }
+  /* Include a neighboring texel for filtering. The rounded-up texture
+   * height can add another row below the logical bottom edge. */
+  int left = fmaxf(0, floorf(box[0] * sx - x) - 1);
+  int top = fmaxf(0, floorf(box[1] * sy - y) - 1);
+  int right = fminf(w, ceilf(box[2] * sx - x) + 1);
+  int bottom = fminf(h, ceilf(box[3] * sy - y) + 2);
+  rect[0] = left;
+  rect[1] = h - bottom;
+  rect[2] = right - left;
+  rect[3] = bottom - top;
+  return right > left && bottom > top && (rect[2] < w || rect[3] < h);
+}
+
+static int contains_region(const int valid[4], const int rect[4]) {
+  return valid[0] <= rect[0] && valid[1] <= rect[1] &&
+         valid[0] + valid[2] >= rect[0] + rect[2] &&
+         valid[1] + valid[3] >= rect[1] + rect[3];
 }
 
 static const char *resolve_rows =
@@ -2164,7 +2198,34 @@ static int draw_region(GpuRenderer *r, const GpuScene *s, unsigned fbo, int w, i
       Target *color = &slot->color;
       slot->used = ++r->three_draws;
       slot->batch = i;
-      if (!serial || slot->serial != serial || color->w != tw || color->h != th) {
+      /* Layers may sample beyond the visible area for effects. An exposed
+       * strip also needs fresh samples even when the pose hasn't changed. */
+      int rect[4];
+      int region = r->host.three_region && !samples && !depth &&
+                   visible_three(s, b, sx, sy, span, tw, th, rect);
+      if (!region) {
+        rect[0] = rect[1] = 0;
+        rect[2] = tw;
+        rect[3] = th;
+      }
+      int same = serial && slot->serial == serial && color->w == tw && color->h == th;
+      if (!same || !contains_region(slot->valid, rect)) {
+        /* Reverse scrolling often exposes just one strip of an unchanged
+         * canvas. Keep the rows that are already in the color target. */
+        int paint[4];
+        memcpy(paint, rect, sizeof paint);
+        const int *old = slot->valid;
+        if (same && r->host.three_region && old[0] == rect[0] && old[2] == rect[2]) {
+          int end = rect[1] + rect[3], previous = old[1] + old[3];
+          if (old[1] <= rect[1] && rect[1] < previous) {
+            paint[1] = previous;
+            paint[3] = end - previous;
+            region = 1;
+          } else if (old[1] < end && end <= previous) {
+            paint[3] = old[1] - rect[1];
+            region = 1;
+          }
+        }
         slot->serial = 0;
         /* A single-sample canvas draws directly into the cached texture. */
         int need_depth = samples || b->three_single_sample ||
@@ -2181,14 +2242,27 @@ static int draw_region(GpuRenderer *r, const GpuScene *s, unsigned fbo, int w, i
         glDepthMask(GL_TRUE);
         glStencilMask(~0u);
         glClearColor(0, 0, 0, 0);
+        if (region) {
+          glEnable(GL_SCISSOR_TEST);
+          glScissor(paint[0], paint[1], paint[2], paint[3]);
+        }
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
-        int result = (samples ? r->host.three_samples : r->host.three)(
-            r->host.user, b->three, color->framebuffer, tw, th);
+        if (region) {
+          glDisable(GL_SCISSOR_TEST);
+        }
+        int result;
+        if (region) {
+          result = r->host.three_region(b->three, color->framebuffer, tw, th, paint);
+        } else {
+          result = (samples ? r->host.three_samples : r->host.three)(
+              r->host.user, b->three, color->framebuffer, tw, th);
+        }
         if (!result) {
           return fail(r, "Three GPU callback failed");
         }
         if (result == GPU_THREE_COMPLETE) {
           slot->serial = serial;
+          memcpy(slot->valid, rect, sizeof rect);
         }
         state(r, s, current, w, h);
       }

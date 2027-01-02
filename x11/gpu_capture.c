@@ -449,7 +449,7 @@ static void release_three(void *user, void *frame) {
 static int draw_three(void *user, void *frame, unsigned framebuffer, int width,
                       int height) {
   (void)user;
-  return host.three.draw && host.three.draw(frame, framebuffer, width, height);
+  return host.three.draw ? host.three.draw(frame, framebuffer, width, height) : 0;
 }
 
 const GpuCapture *x11_gpu_capture(X11TextFont *(*font)(int, float, int, int)) {
@@ -465,7 +465,9 @@ const GpuCapture *x11_gpu_capture(X11TextFont *(*font)(int, float, int, int)) {
 }
 
 const GpuRenderHost *x11_gpu_render_host(void) {
-  host.render = (GpuRenderHost){.three = draw_three};
+  host.render = (GpuRenderHost){.three = draw_three,
+                                .three_serial = host.three.serial,
+                                .three_region = host.three.draw_region};
   return &host.render;
 }
 

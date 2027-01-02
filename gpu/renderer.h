@@ -23,6 +23,10 @@ typedef struct {
   /* Draw the original sample grid into a depth-backed texture. The compositor
    * resolves it with one linear lookup per aligned output pixel. */
   int (*three_samples)(void *, void *, unsigned framebuffer, int width, int height);
+  /* Draw a visible subrectangle in bottom-up destination pixels. The
+   * completion result covers only this rectangle. */
+  int (*three_region)(void *frame, unsigned framebuffer, int width, int height,
+                      const int rect[4]);
 } GpuRenderHost;
 
 GpuRenderer *gpu_renderer_create(const GpuRenderHost *, char *, size_t);
