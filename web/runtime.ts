@@ -1001,7 +1001,12 @@ export class Runtime extends PageHost<ZxProgram> {
       show(this.stderrLine);
       this.stderrLine = "";
     } else if (stream === 1 && this.stdoutLine) {
-      console.log(this.stdoutLine);
+      // Flushing a partial line must not insert a newline on a byte stream.
+      if (typeof process !== "undefined" && process.stdout?.write) {
+        process.stdout.write(this.stdoutLine);
+      } else {
+        console.log(this.stdoutLine);
+      }
       this.stdoutLine = "";
     }
     return byte === -1 ? 0 : byte;
