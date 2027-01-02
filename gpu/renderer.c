@@ -1959,6 +1959,11 @@ static int repair_rects(const Damage *d, float sx, float sy, int w, int h,
 static ThreeTarget *three_target(GpuRenderer *r, uint64_t serial, size_t batch, int w,
                                  int h) {
   ThreeTarget *oldest = r->three, *same = NULL;
+  /* Uncached canvases still reuse storage. Keep small overlays apart from
+   * the full-size scratch target, including its depth attachment. */
+  if (!serial && !r->host.three_serial && (int64_t)w * h <= THREE_PIXELS / 2) {
+    return &r->three[1];
+  }
   if (!serial || (int64_t)w * h > THREE_PIXELS) {
     return oldest;
   }
